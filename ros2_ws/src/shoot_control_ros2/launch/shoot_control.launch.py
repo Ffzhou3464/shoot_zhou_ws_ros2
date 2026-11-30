@@ -1,0 +1,53 @@
+from pathlib import Path
+
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
+
+
+def generate_launch_description():
+    package_share = Path(get_package_share_directory("shoot_control_ros2"))
+    mp3_dir = next(
+        (
+            parent / "src" / "robot_slam" / "mp3"
+            for parent in (package_share, *package_share.parents)
+            if (parent / "src" / "robot_slam" / "mp3").is_dir()
+        ),
+        Path(""),
+    )
+
+    return LaunchDescription(
+        [
+            DeclareLaunchArgument("auto_start", default_value="false"),
+            DeclareLaunchArgument("mock_clue", default_value="true"),
+            DeclareLaunchArgument("clue_settle", default_value="0.35"),
+            DeclareLaunchArgument("navigation_timeout_sec", default_value="180.0"),
+            Node(
+                package="shoot_control_ros2",
+                executable="shoot_control_ros2",
+                name="shoot_control_ros2",
+                output="screen",
+                parameters=[
+                    {
+                        "use_sim_time": True,
+                        "auto_start": ParameterValue(
+                            LaunchConfiguration("auto_start"), value_type=bool
+                        ),
+                        "mock_clue": ParameterValue(
+                            LaunchConfiguration("mock_clue"), value_type=bool
+                        ),
+                        "clue_settle": ParameterValue(
+                            LaunchConfiguration("clue_settle"), value_type=float
+                        ),
+                        "navigation_timeout_sec": ParameterValue(
+                            LaunchConfiguration("navigation_timeout_sec"), value_type=float
+                        ),
+                        "mp3_dir": str(mp3_dir),
+                    }
+                ],
+            ),
+        ]
+    )

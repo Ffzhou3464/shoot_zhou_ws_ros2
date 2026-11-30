@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""ROS 2 competition flow for clue detection and placeholder shooting."""
+
+import math
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import rclpy
+from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseStamped, Twist
+from nav2_msgs.action import NavigateToPose
+from rclpy.action import ActionClient
+from rclpy.duration import Duration
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.node import Node
+from rclpy.parameter import Parameter
+from rclpy.time import Time
+from std_msgs.msg import String
+from std_srvs.srv import Trigger
+from tf2_ros import Buffer, TransformException, TransformListener
+
+
+GOALS = (
+    ("clue", 0.35, -0.18, 90.0),
+    ("ring", 0.95, -0.40, 0.0),
+    ("rotating", 0.95, -1.62, 0.0),
+    ("moving", 0.95, -2.80, 0.0),
+)
+CLUE_APPROACH = ("clue_approach", 0.85, -0.18, 90.0)
+# The ROS 1 relative end offset lands in an unknown/border cell of the current
+# Nav2 map. Keep the end goal at the nearest interior point with >=0.34 m map
+# clearance for the configured robot footprint.
+END_TRANSLATION_SAFE_MIN = (0.173, -2.940)
+
+
+class ShootControlNode(Node):
+    def __init__(self):
+        super().__init__(
+            "shoot_control_ros2",
+            parameter_overrides=[Parameter("use_sim_time", value=True)],
+        )
+        self.declare_parameter("auto_start", False)
+        self.declare_parameter("mock_clue", True)
+        self.declare_parameter("clue_settle", 0.35)
+        self.declare_parameter("mp3_dir", "")
+        self.declare_parameter("navigation_timeout_sec", 180.0)
+
+        self.auto_start = bool(self.get_parameter("auto_start").value)
+        self.mock_clue = bool(self.get_parameter("mock_clue").value)
+        self.clue_settle = float(self.get_parameter("clue_settle").value)
+        self.navigation_timeout_sec = float(
+            self.get_parameter("navigation_timeout_sec").value
+        )
+        self.mp3_dir = Path(str(self.get_parameter("mp3_dir").value))
+
+        self.executor = None
+        self.current_goal_handle = None
+        self.cmd_vel_pub = self.create_publisher(Twist, "/cmd_vel", 10)
+        self.shoot_pub = self.create_publisher(String, "/shoot", 10)
+        self.nav_client = ActionClient(self, NavigateToPose, "/navigate_to_pose")
+        self.tf_buffer = Buffer(node=self)
+        self.tf_listener = TransformListener(self.tf_buffer, self, spin_thread=False)
+        self.clue_client = self.create_client(Trigger, "/clue_detection")
+        self.clue_service = None
+        if self.mock_clue:
+            self.clue_service = self.create_service(
+                Trigger, "/clue_detection", self._mock_clue_callback
+            )
+
+        self.get_logger().info(
+            "Controller ready: use_sim_time=true, auto_start={}, mock_clue={}".format(
+                self.auto_start, self.mock_clue
+            )
+        )
+
+    def _mock_clue_callback(self, _request, response):
+        response.success = True
+        response.message = "3,7"
+        self.get_logger().info("Mock /clue_detection returned 3,7")
+        return response
+
+    def _spin_once(self, timeout_sec=0.1):
+        self.executor.spin_once(timeout_sec=timeout_sec)
+
+    def _wait_for_sim_time(self, timeout_sec=30.0):
+        deadline = time.monotonic() + timeout_sec
+        while rclpy.ok() and time.monotonic() < deadline:
+            if self.get_clock().now().nanoseconds > 0:
+                return True
+            self._spin_once(0.1)
+        self.get_logger().error("No advancing /clock received; refusing wall-time run")
+        return False
+
+    def _wait_future(self, future, timeout_sec, label):
+        deadline = time.monotonic() + timeout_sec
+        while rclpy.ok() and not future.done():
+            if time.monotonic() >= deadline:
+                self.get_logger().error("Timed out waiting for {}".format(label))
+                return None
+            self._spin_once(0.1)
+        if not rclpy.ok():
+            return None
+        try:
+            return future.result()
+        except Exception as exc:
+            self.get_logger().error("{} failed: {}".format(label, exc))
+            return None
+
+    def _sleep_sim_time(self, seconds, label):
+        if seconds <= 0.0:
+            return True
+        start = self.get_clock().now()
+        target_ns = start.nanoseconds + int(seconds * 1_000_000_000)
+        wall_deadline = time.monotonic() + max(10.0, seconds * 10.0)
+        while rclpy.ok() and self.get_clock().now().nanoseconds < target_ns:
+            if time.monotonic() >= wall_deadline:
+                self.get_logger().error(
+                    "Simulation clock stopped during {}".format(label)
+                )
+                return False
+            self._spin_once(0.1)
+        return rclpy.ok()
+
+    def _elapsed_sim(self, start):
+        return max(0.0, (self.get_clock().now() - start).nanoseconds / 1e9)
+
+    def _publish_stop(self):
+        self.cmd_vel_pub.publish(Twist())
+
+    def _play_mp3(self, path):
+        path = Path(path)
+        if not path.is_file():
+            self.get_logger().warning("Audio file missing; continuing: {}".format(path))
+            return False
+
+        player = shutil.which("mplayer")
+        if player:
+            command = [player, "-nolirc", "-really-quiet", str(path)]
+        else:
+            player = shutil.which("ffplay")
+            if not player:
+                self.get_logger().warning(
+                    "Neither mplayer nor ffplay is installed; skipping {}".format(path.name)
+                )
+                return False
+            command = [
+                player,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nodisp",
+                "-autoexit",
+                str(path),
+            ]
+
+        try:
+            result = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=8.0,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            self.get_logger().warning("Audio playback timed out; continuing: {}".format(path.name))
+            return False
+        except OSError as exc:
+            self.get_logger().warning("Audio playback unavailable; continuing: {}".format(exc))
+            return False
+
+        if result.returncode != 0:
+            detail = (result.stderr or "").strip().replace("\n", " ")[:200]
+            self.get_logger().warning(
+                "Audio playback failed for {} (rc={}): {}".format(
+                    path.name, result.returncode, detail or "no player details"
+                )
+            )
+            return False
+        return True
+
+    def _announce_target(self, kind, target_id):
+        self.get_logger().info("Target identified: {} {}".format(kind, target_id))
+        candidates = (
+            self.mp3_dir / ("spin" if kind == "rotating" else "move") / "{}.mp3".format(target_id),
+            self.mp3_dir / "ar{}.mp3".format(target_id),
+            self.mp3_dir / "{:02d}.mp3".format(target_id),
+        )
+        audio = next((candidate for candidate in candidates if candidate.is_file()), None)
+        if audio is None:
+            self.get_logger().warning("No target audio found for {}".format(target_id))
+            return
+        self._play_mp3(audio)
+
+    def _wait_for_nav_server(self, timeout_sec=120.0):
+        deadline = time.monotonic() + timeout_sec
+        while rclpy.ok() and time.monotonic() < deadline:
+            if self.nav_client.wait_for_server(timeout_sec=0.2):
+                return True
+            self._spin_once(0.05)
+        self.get_logger().error("Nav2 /navigate_to_pose action server is unavailable")
+        return False
+
+    @staticmethod
+    def _make_goal(x, y, yaw_deg, stamp):
+        goal = NavigateToPose.Goal()
+        goal.pose = PoseStamped()
+        goal.pose.header.frame_id = "map"
+        goal.pose.header.stamp = stamp
+        goal.pose.pose.position.x = float(x)
+        goal.pose.pose.position.y = float(y)
+        half_yaw = math.radians(float(yaw_deg)) * 0.5
+        goal.pose.pose.orientation.z = math.sin(half_yaw)
+        goal.pose.pose.orientation.w = math.cos(half_yaw)
+        return goal
+
+    def _navigate(self, name, x, y, yaw_deg):
+        self._publish_stop()
+        if not self._sleep_sim_time(0.2, "pre-navigation stop"):
+            return False
+        goal = self._make_goal(x, y, yaw_deg, self.get_clock().now().to_msg())
+        started = self.get_clock().now()
+        self.get_logger().info(
+            "Navigate stage={} goal=({:.3f}, {:.3f}, {:.1f}deg)".format(
+                name, x, y, yaw_deg
+            )
+        )
+
+        response = self._wait_future(
+            self.nav_client.send_goal_async(goal),
+            15.0,
+            "Nav2 goal acceptance ({})".format(name),
+        )
+        if response is None or not response.accepted:
+            self._publish_stop()
+            self.get_logger().error("Nav2 rejected stage {}".format(name))
+            return False
+
+        self.current_goal_handle = response
+        result = self._wait_future(
+            response.get_result_async(),
+            self.navigation_timeout_sec,
+            "Nav2 result ({})".format(name),
+        )
+        self.current_goal_handle = None
+        self._publish_stop()
+        if result is None:
+            cancel = response.cancel_goal_async()
+            self._wait_future(cancel, 5.0, "cancel Nav2 goal ({})".format(name))
+            return False
+
+        elapsed = self._elapsed_sim(started)
+        if result.status != GoalStatus.STATUS_SUCCEEDED:
+            self.get_logger().error(
+                "RESULT stage={} status={} sim_sec={:.3f}".format(
+                    name, result.status, elapsed
+                )
+            )
+            return False
+        self.get_logger().info(
+            "RESULT stage={} status=SUCCEEDED sim_sec={:.3f}".format(name, elapsed)
+        )
+        return True
+
+    def _call_clue_service(self):
+        deadline = time.monotonic() + 15.0
+        while rclpy.ok() and time.monotonic() < deadline:
+            if self.clue_client.wait_for_service(timeout_sec=0.2):
+                break
+            self._spin_once(0.05)
+        else:
+            self.get_logger().error("/clue_detection service is unavailable")
+            return None
+
+        started = self.get_clock().now()
+        response = self._wait_future(
+            self.clue_client.call_async(Trigger.Request()),
+            10.0,
+            "/clue_detection response",
+        )
+        if response is None or not response.success:
+            self.get_logger().error("/clue_detection returned failure")
+            return None
+
+        try:
+            rotating_text, moving_text = response.message.split(",")
+            rotating_id = int(rotating_text.strip())
+            moving_id = int(moving_text.strip())
+        except (ValueError, TypeError):
+            self.get_logger().error(
+                "Invalid clue response; expected rotating,moving IDs: {!r}".format(
+                    response.message
+                )
+            )
+            return None
+        if rotating_id not in range(1, 6) or moving_id not in range(6, 9):
+            self.get_logger().error("Clue IDs are outside the competition ranges")
+            return None
+        self.get_logger().info(
+            "RESULT stage=clue_detection status=SUCCEEDED sim_sec={:.3f} ids={},{}".format(
+                self._elapsed_sim(started), rotating_id, moving_id
+            )
+        )
+        return rotating_id, moving_id
+
+    def _lookup_pose(self, timeout_sec=2.0):
+        deadline = time.monotonic() + timeout_sec
+        while rclpy.ok() and time.monotonic() < deadline:
+            try:
+                transform = self.tf_buffer.lookup_transform(
+                    "map", "base_footprint", Time(), timeout=Duration(seconds=0.0)
+                )
+                t = transform.transform.translation
+                q = transform.transform.rotation
+                yaw = math.atan2(
+                    2.0 * (q.w * q.z + q.x * q.y),
+                    1.0 - 2.0 * (q.y * q.y + q.z * q.z),
+                )
+                return t.x, t.y, yaw
+            except TransformException:
+                self._spin_once(0.1)
+        self.get_logger().error("Could not get TF map -> base_footprint")
+        return None
+
+    @staticmethod
+    def _normalize_angle(angle):
+        return math.atan2(math.sin(angle), math.cos(angle))
+
+    def _drive_to_clue_pose(self, x, y, yaw_deg, timeout_sec=30.0):
+        """Use TF feedback for the short final correction after Nav2 approach."""
+        target_yaw = math.radians(yaw_deg)
+        started = self.get_clock().now()
+        deadline = time.monotonic() + timeout_sec
+        while rclpy.ok() and time.monotonic() < deadline:
+            pose = self._lookup_pose(timeout_sec=0.5)
+            if pose is None:
+                self._publish_stop()
+                return False
+
+            dx = x - pose[0]
+            dy = y - pose[1]
+            distance = math.hypot(dx, dy)
+            yaw_error = self._normalize_angle(target_yaw - pose[2])
+            command = Twist()
+
+            if distance > 0.035:
+                heading_error = self._normalize_angle(math.atan2(dy, dx) - pose[2])
+                if abs(heading_error) > 0.18:
+                    command.angular.z = max(-0.6, min(0.6, 1.5 * heading_error))
+                else:
+                    command.linear.x = min(0.12, max(0.035, 0.6 * distance))
+                    command.angular.z = max(-0.35, min(0.35, heading_error))
+            elif abs(yaw_error) > 0.08:
+                command.angular.z = max(-0.4, min(0.4, 1.2 * yaw_error))
+            else:
+                self._publish_stop()
+                self.get_logger().info(
+                    "RESULT stage=clue_tf_correction status=SUCCEEDED "
+                    "sim_sec={:.3f} final_error_m={:.3f}".format(
+                        self._elapsed_sim(started), distance
+                    )
+                )
+                return True
+
+            self.cmd_vel_pub.publish(command)
+            self._spin_once(0.05)
+
+        self._publish_stop()
+        self.get_logger().error(
+            "RESULT stage=clue_tf_correction status=TIMEOUT sim_sec={:.3f}".format(
+                self._elapsed_sim(started)
+            )
+        )
+        return False
+
+    def _wait_for_start(self):
+        if self.auto_start:
+            self.get_logger().info("auto_start=true; beginning competition")
+            return True
+        while rclpy.ok():
+            try:
+                line = input("输入 1 起跑（q 退出）：").strip().lower()
+            except EOFError:
+                self.get_logger().error("No terminal input available; set auto_start:=true")
+                return False
+            if line == "1":
+                return True
+            if line in ("q", "quit", "exit"):
+                return False
+            self.get_logger().warning("请输入 1 起跑或 q 退出")
+        return False
+
+    def run_competition(self):
+        if not self._wait_for_sim_time():
+            return False
+        if not self._wait_for_nav_server():
+            return False
+        if not self._wait_for_start():
+            self.get_logger().warning("Competition not started")
+            return False
+
+        total_started = self.get_clock().now()
+        self.get_logger().info("RESULT competition status=STARTED")
+        self._play_mp3(self.mp3_dir / "start.mp3")
+
+        clue_started = self.get_clock().now()
+        if not self._navigate(*CLUE_APPROACH):
+            self.get_logger().error("Competition aborted at clue approach navigation")
+            return False
+        if not self._drive_to_clue_pose(*GOALS[0][1:]):
+            self.get_logger().error("Competition aborted before reaching the clue point")
+            return False
+        self.get_logger().info(
+            "RESULT stage=clue status=SUCCEEDED sim_sec={:.3f}".format(
+                self._elapsed_sim(clue_started)
+            )
+        )
+
+        self._publish_stop()
+        settle_started = self.get_clock().now()
+        if not self._sleep_sim_time(self.clue_settle, "clue_settle"):
+            return False
+        self.get_logger().info(
+            "RESULT stage=clue_settle status=SUCCEEDED sim_sec={:.3f}".format(
+                self._elapsed_sim(settle_started)
+            )
+        )
+
+        target_ids = self._call_clue_service()
+        if target_ids is None:
+            self._publish_stop()
+            return False
+        rotating_id, moving_id = target_ids
+        self._announce_target("rotating", rotating_id)
+        self._announce_target("moving", moving_id)
+
+        for name, x, y, yaw_deg in GOALS[1:]:
+            if not self._navigate(name, x, y, yaw_deg):
+                self.get_logger().error("Competition aborted at {} navigation".format(name))
+                return False
+            message = String()
+            message.data = "fire"
+            self.shoot_pub.publish(message)
+            self.get_logger().info(
+                "SHOT stage={} payload=fire target_ids={},{}".format(
+                    name, rotating_id, moving_id
+                )
+            )
+
+        pose = self._lookup_pose()
+        if pose is None:
+            self._publish_stop()
+            return False
+        requested_x = pose[0] - 1.0
+        requested_y = pose[1] - 0.5
+        target_x = max(requested_x, END_TRANSLATION_SAFE_MIN[0])
+        target_y = max(requested_y, END_TRANSLATION_SAFE_MIN[1])
+        target_yaw_deg = math.degrees(pose[2])
+        self.get_logger().info(
+            "End translation from TF: current=({:.3f},{:.3f}) requested=({:.3f},{:.3f}) "
+            "safe_goal=({:.3f},{:.3f})".format(
+                pose[0], pose[1], requested_x, requested_y, target_x, target_y
+            )
+        )
+        if not self._navigate("end_translation", target_x, target_y, target_yaw_deg):
+            self.get_logger().error("Competition aborted at end translation")
+            self._publish_stop()
+            return False
+
+        self._play_mp3(self.mp3_dir / "end.mp3")
+        self.get_logger().info(
+            "RESULT competition status=SUCCEEDED total_sim_sec={:.3f} shots_sent=3".format(
+                self._elapsed_sim(total_started)
+            )
+        )
+        return True
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = ShootControlNode()
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    node.executor = executor
+    success = False
+    try:
+        success = node.run_competition()
+    except KeyboardInterrupt:
+        node.get_logger().warning("Competition interrupted")
+        if node.current_goal_handle is not None:
+            node.current_goal_handle.cancel_goal_async()
+    finally:
+        if rclpy.ok():
+            node._publish_stop()
+            executor.spin_once(timeout_sec=0.1)
+        executor.remove_node(node)
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+    return 0 if success else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
