@@ -5,7 +5,7 @@ import math
 
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import Float64
+from std_msgs.msg import Float64, Float64MultiArray
 
 
 class TargetMotion(Node):
@@ -27,6 +27,7 @@ class TargetMotion(Node):
         self.moving_pub = self.create_publisher(
             Float64, "/model/shoot_moving_target/joint/moving_slide/cmd_vel", 10
         )
+        self.state_pub = self.create_publisher(Float64MultiArray, "/shoot_sim/target_state", 10)
         self.start_time = None
         self.create_timer(1.0 / self.update_rate, self.update)
 
@@ -47,6 +48,13 @@ class TargetMotion(Node):
             omega = self.moving_speed / self.moving_travel
             moving.data = self.moving_speed * math.cos(omega * elapsed)
         self.moving_pub.publish(moving)
+        state = Float64MultiArray()
+        moving_offset = (
+            0.0 if self.moving_speed == 0.0
+            else self.moving_travel * math.sin(self.moving_speed / self.moving_travel * elapsed)
+        )
+        state.data = [self.rotation_speed * elapsed, moving_offset, elapsed]
+        self.state_pub.publish(state)
 
 
 def main(args=None):

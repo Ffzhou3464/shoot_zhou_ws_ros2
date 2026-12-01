@@ -23,7 +23,7 @@ from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import Image
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String, UInt8
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 from visualization_msgs.msg import MarkerArray
@@ -36,7 +36,7 @@ GOALS = (
     ("moving", 1.10, 0.50, -90.0),
 )
 END_GOAL = (1.55, 1.55, -90.0)
-CORRIDOR_Y = 1.52
+CORRIDOR_Y = 1.50
 
 
 class ShootControlNode(Node):
@@ -70,6 +70,9 @@ class ShootControlNode(Node):
         # Feed direct alignment commands through Nav2's smoother and collision monitor.
         self.cmd_vel_pub = self.create_publisher(Twist, "/cmd_vel_nav", 10)
         self.shoot_pub = self.create_publisher(String, "/shoot", 10)
+        # Simulation-only shot metadata; the real /shoot interface stays "fire".
+        self.sim_target_pub = self.create_publisher(UInt8, "/shoot_sim/target_id", 10)
+        self.sim_complete_pub = self.create_publisher(Bool, "/shoot_sim/mission_complete", 10)
         self.latest_detections = {}
         self.create_subscription(MarkerArray, "/target/detections", self._target_callback, 10)
         self.bridge = CvBridge()
@@ -237,7 +240,7 @@ class ShootControlNode(Node):
                         return True
                 else:
                     stable_frames = 0
-                    command.linear.y = max(-0.25, min(0.25, -0.45 * lateral))
+                    command.linear.y = max(-0.55, min(0.55, -3.5 * lateral))
             else:
                 stable_frames = 0
                 last_stamp_ns = None
@@ -589,16 +592,26 @@ class ShootControlNode(Node):
             ("moving", 1.10, 0.50, -90.0, moving_id, 0.0),
         )
         for index, (name, x, y, yaw_deg, target_id, entry_x) in enumerate(routes):
+            target_meta = UInt8()
+            target_meta.data = int(target_id)
+            self.sim_target_pub.publish(target_meta)
             if index == 0:
                 route_name = "clue_to_ring"
                 poses = [(-1.10, 1.35, -90.0), (x, y, yaw_deg)]
             else:
                 route_name = "ring_to_rotating" if name == "rotating" else "rotating_to_moving"
-                poses = [
-                    (entry_x, CORRIDOR_Y, -90.0),
-                    (x, CORRIDOR_Y, -90.0),
-                    (x, y, yaw_deg),
-                ]
+                if name == "rotating":
+                    poses = [
+                        (-0.90, CORRIDOR_Y, -90.0),
+                        (0.25, CORRIDOR_Y, -90.0),
+                        (x, y, yaw_deg),
+                    ]
+                else:
+                    poses = [
+                        (0.15, CORRIDOR_Y, -90.0),
+                        (0.90, CORRIDOR_Y, -90.0),
+                        (x, y, yaw_deg),
+                    ]
             if not self._navigate_through_poses(route_name, poses):
                 self.get_logger().error("Competition aborted while navigating {}".format(name))
                 return False
@@ -620,6 +633,10 @@ class ShootControlNode(Node):
             return False
 
         self._play_mp3(self.mp3_dir / "end.mp3")
+        complete = Bool()
+        complete.data = True
+        self.sim_complete_pub.publish(complete)
+        self._spin_once(0.2)
         self.get_logger().info(
             "RESULT competition status=SUCCEEDED total_sim_sec={:.3f} shots_sent=3".format(
                 self._elapsed_sim(total_started)

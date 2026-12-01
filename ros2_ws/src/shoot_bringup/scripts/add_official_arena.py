@@ -42,7 +42,7 @@ def add_floor_texture(world, model_name, x, y, sx, sy, texture):
     pbr = ET.SubElement(material, "pbr")
     metal = ET.SubElement(pbr, "metal")
     ET.SubElement(metal, "albedo_map").text = texture
-    ET.SubElement(metal, "roughness").text = "0.9"
+    ET.SubElement(metal, "roughness").text = "0.98"
 
 
 def add_clue_stand(world):
@@ -60,7 +60,7 @@ def add_clue_stand(world):
     ET.SubElement(material, "diffuse").text = "1 1 1 1"
     metal = ET.SubElement(ET.SubElement(material, "pbr"), "metal")
     ET.SubElement(metal, "albedo_map").text = "model://shoot_clue_board/materials/textures/clue_board.png"
-    ET.SubElement(metal, "roughness").text = "0.9"
+    ET.SubElement(metal, "roughness").text = "0.98"
 
 
 def append_field(world):

@@ -104,7 +104,7 @@ controller_server:
       plugin: "nav2_mppi_controller::MPPIController"
       time_steps: 56
       model_dt: 0.05
-      batch_size: 600
+      batch_size: 300
       ax_max: 2.0
       ax_min: -2.0
       ay_max: 2.0
@@ -113,11 +113,11 @@ controller_server:
       vx_std: 0.2
       vy_std: 0.2
       wz_std: 0.4
-      vx_max: 0.80
-      vx_min: -0.80
-      vy_max: 0.80
-      vy_min: -0.80
-      wz_max: 1.9
+      vx_max: 0.88
+      vx_min: -0.88
+      vy_max: 0.88
+      vy_min: -0.88
+      wz_max: 2.4
       iteration_count: 1
       prune_distance: 1.7
       transform_tolerance: 0.1
@@ -142,7 +142,7 @@ controller_server:
       GoalCritic:
         enabled: true
         cost_power: 1
-        cost_weight: 5.0
+        cost_weight: 4.0
         threshold_to_consider: 1.4
       GoalAngleCritic:
         enabled: true
@@ -167,7 +167,7 @@ controller_server:
       PathAlignCritic:
         enabled: true
         cost_power: 1
-        cost_weight: 14.0
+        cost_weight: 12.0
         max_path_occupancy_ratio: 0.05
         trajectory_point_step: 4
         threshold_to_consider: 0.5
@@ -176,7 +176,7 @@ controller_server:
       PathFollowCritic:
         enabled: true
         cost_power: 1
-        cost_weight: 5.0
+        cost_weight: 7.0
         offset_from_furthest: 5
         threshold_to_consider: 1.4
       PathAngleCritic:
@@ -370,10 +370,10 @@ velocity_smoother:
     stamp_smoothed_velocity_with_smoothing_time: False
     scale_velocities: False
     feedback: "OPEN_LOOP"
-    max_velocity: [0.80, 0.80, 2.0]
-    min_velocity: [-0.80, -0.80, -2.0]
-    max_accel: [2.5, 2.0, 3.2]
-    max_decel: [-2.5, -2.0, -3.2]
+    max_velocity: [0.88, 0.88, 2.4]
+    min_velocity: [-0.88, -0.88, -2.4]
+    max_accel: [2.8, 2.8, 3.5]
+    max_decel: [-2.8, -2.8, -3.5]
     odom_topic: "odom"
     odom_duration: 0.1
     deadband_velocity: [0.0, 0.0, 0.0]

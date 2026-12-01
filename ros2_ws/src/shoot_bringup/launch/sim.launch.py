@@ -89,7 +89,15 @@ def launch_setup(context, *args, **kwargs):
         package="shoot_bringup",
         executable="shoot_sim.py",
         name="shoot_sim",
-        parameters=[{"use_sim_time": True}],
+        parameters=[
+            {
+                "use_sim_time": True,
+                "projectile_speed": ParameterValue(LaunchConfiguration("projectile_speed"), value_type=float),
+                "rotation_speed": ParameterValue(LaunchConfiguration("rotation_speed"), value_type=float),
+                "moving_speed": ParameterValue(LaunchConfiguration("moving_speed"), value_type=float),
+                "moving_travel": ParameterValue(LaunchConfiguration("moving_travel"), value_type=float),
+            }
+        ],
         output="screen",
     )
     target_motion = Node(
@@ -198,5 +206,6 @@ def generate_launch_description():
         DeclareLaunchArgument("rotation_speed", default_value="1.0"),
         DeclareLaunchArgument("moving_speed", default_value="0.25"),
         DeclareLaunchArgument("moving_travel", default_value="0.15"),
+        DeclareLaunchArgument("projectile_speed", default_value="15.0"),
         OpaqueFunction(function=launch_setup),
     ])

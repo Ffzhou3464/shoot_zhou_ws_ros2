@@ -2,16 +2,40 @@
 """ArUco and ring-target detector publishing camera-frame target poses."""
 
 from pathlib import Path
+import time
 
 import cv2
-cv2.setNumThreads(1)
+cv2.setNumThreads(2)
 import numpy as np
 import rclpy
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge
 from rclpy.node import Node
+from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CameraInfo, Image
+from std_msgs.msg import UInt8
 from visualization_msgs.msg import Marker, MarkerArray
+
+from illumination import preprocess_illumination
+
+
+def make_aruco_parameters():
+    parameters = cv2.aruco.DetectorParameters_create()
+    parameters.adaptiveThreshWinSizeMin = 3
+    parameters.adaptiveThreshWinSizeMax = 35
+    parameters.adaptiveThreshWinSizeStep = 4
+    parameters.minMarkerPerimeterRate = 0.01
+    parameters.maxMarkerPerimeterRate = 4.0
+    parameters.maxErroneousBitsInBorderRate = 0.5
+    parameters.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+    parameters.cornerRefinementWinSize = 5
+    parameters.cornerRefinementMaxIterations = 30
+    parameters.cornerRefinementMinAccuracy = 0.1
+    return parameters
+
+
+def detect_aruco(gray, dictionary, parameters):
+    return cv2.aruco.detectMarkers(gray, dictionary, parameters=parameters)
 
 
 class TargetDetector(Node):
@@ -26,6 +50,11 @@ class TargetDetector(Node):
         self.declare_parameter("ring_min_score", 0.45)
         self.declare_parameter("ring_max_distance", 2.5)
         self.declare_parameter("processing_rate", 5.0)
+        self.declare_parameter("illumination_preprocess", True)
+        self.declare_parameter("illumination_clip_limit", 2.0)
+        self.declare_parameter("illumination_grid_size", 8)
+        self.declare_parameter("illumination_target_luma", 128.0)
+        self.declare_parameter("simulation_mode", False)
         self.bridge = CvBridge()
         self.fx, self.fy, self.cx, self.cy = 671.38664, 668.23485, 332.71825, 274.53603
         self.distortion = np.asarray([-0.496545, 0.234349, -0.012381, -0.004793, 0.0], dtype=np.float64)
@@ -34,6 +63,27 @@ class TargetDetector(Node):
         self.ring_diameter = float(self.get_parameter("ring_diameter").value)
         self.ring_min_score = float(self.get_parameter("ring_min_score").value)
         self.ring_max_distance = float(self.get_parameter("ring_max_distance").value)
+        self.illumination_enabled = bool(self.get_parameter("illumination_preprocess").value)
+        clip_limit = float(self.get_parameter("illumination_clip_limit").value)
+        grid_size = int(self.get_parameter("illumination_grid_size").value)
+        if clip_limit <= 0.0 or grid_size < 2:
+            raise ValueError("illumination_clip_limit and illumination_grid_size must be positive")
+        self.illumination_target_luma = float(self.get_parameter("illumination_target_luma").value)
+        self.illumination_clahe = cv2.createCLAHE(
+            clipLimit=clip_limit, tileGridSize=(grid_size, grid_size)
+        )
+        warmup_started = time.perf_counter()
+        preprocess_illumination(
+            np.zeros((480, 640, 3), dtype=np.uint8),
+            self.illumination_clahe,
+            self.illumination_enabled,
+            self.illumination_target_luma,
+        )
+        self.get_logger().info(
+            "Illumination preprocessing warmup completed in {:.2f}ms".format(
+                (time.perf_counter() - warmup_started) * 1000.0
+            )
+        )
         self.processing_period_ns = int(
             1_000_000_000 / float(self.get_parameter("processing_rate").value)
         )
@@ -41,14 +91,10 @@ class TargetDetector(Node):
             raise ValueError("processing_rate must be positive")
         self.last_image_stamp_ns = 0
         self.camera_frame = str(self.get_parameter("camera_frame").value)
+        self.simulation_mode = bool(self.get_parameter("simulation_mode").value)
+        self.active_target_id = 255 if self.simulation_mode else None
         self.dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
-        self.detector_parameters = cv2.aruco.DetectorParameters_create()
-        self.detector_parameters.adaptiveThreshWinSizeMin = 3
-        self.detector_parameters.adaptiveThreshWinSizeMax = 45
-        self.detector_parameters.adaptiveThreshWinSizeStep = 4
-        self.detector_parameters.minMarkerPerimeterRate = 0.01
-        self.detector_parameters.maxErroneousBitsInBorderRate = 0.5
-        self.detector_parameters.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+        self.detector_parameters = make_aruco_parameters()
         self.ring_template = cv2.imread(str(share / "templates" / "52.png"), cv2.IMREAD_GRAYSCALE)
         if self.ring_template is None:
             raise FileNotFoundError("Installed grayscale ring target template 52.png is missing")
@@ -60,8 +106,20 @@ class TargetDetector(Node):
         self.detections_pub = self.create_publisher(MarkerArray, "/target/detections", 10)
         self.image_pub = self.create_publisher(Image, "/target/detection_image", 10)
         self.create_subscription(CameraInfo, str(self.get_parameter("camera_info_topic").value), self.camera_info, 10)
-        self.create_subscription(Image, str(self.get_parameter("image_topic").value), self.image_callback, 10)
+        image_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+        )
+        self.create_subscription(
+            Image, str(self.get_parameter("image_topic").value), self.image_callback, image_qos
+        )
+        if self.simulation_mode:
+            self.create_subscription(UInt8, "/shoot_sim/target_id", self.target_callback, 10)
         self.get_logger().info("Target detector ready: ArUco 4x4 IDs 1..8 and 52.png ring template")
+
+    def target_callback(self, message):
+        self.active_target_id = int(message.data)
 
     def _make_camera_matrix(self):
         return np.asarray([[self.fx, 0.0, self.cx], [0.0, self.fy, self.cy], [0.0, 0.0, 1.0]], dtype=np.float64)
@@ -159,10 +217,20 @@ class TargetDetector(Node):
         except Exception as error:
             self.get_logger().error("cv_bridge image conversion failed: {}".format(error))
             return
+        preprocess_started = time.perf_counter()
+        image = preprocess_illumination(
+            image,
+            self.illumination_clahe,
+            self.illumination_enabled,
+            self.illumination_target_luma,
+        )
+        preprocess_ms = (time.perf_counter() - preprocess_started) * 1000.0
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        annotated = image.copy()
+        annotated = None if self.simulation_mode else image.copy()
         output = MarkerArray()
-        corners, ids, _rejected = cv2.aruco.detectMarkers(gray, self.dictionary, parameters=self.detector_parameters)
+        corners, ids, _rejected = detect_aruco(
+            gray, self.dictionary, self.detector_parameters
+        )
         if ids is not None and len(ids):
             rvecs, tvecs, _ = cv2.aruco.estimatePoseSingleMarkers(
                 corners, self.tag_size, self.camera_matrix, self.distortion
@@ -173,22 +241,32 @@ class TargetDetector(Node):
                     continue
                 tx, ty, tz = tvecs[index][0]
                 output.markers.append(self._marker(target_id, message.header.stamp, tx, ty, tz, self.tag_size, (0.15, 0.85, 0.25)))
-                cv2.aruco.drawDetectedMarkers(annotated, [corners[index]], np.asarray([[target_id]], dtype=np.int32))
-                cv2.drawFrameAxes(annotated, self.camera_matrix, self.distortion, rvecs[index], tvecs[index], self.tag_size * 0.45)
+                if annotated is not None:
+                    cv2.aruco.drawDetectedMarkers(annotated, [corners[index]], np.asarray([[target_id]], dtype=np.int32))
+                    cv2.drawFrameAxes(annotated, self.camera_matrix, self.distortion, rvecs[index], tvecs[index], self.tag_size * 0.45)
 
-        ring = self._ring_detection(gray, image)
+        ring = None
+        if not self.simulation_mode or self.active_target_id in (None, 0):
+            ring = self._ring_detection(gray, image)
         if ring is not None:
             px, py, lateral, vertical, distance, score = ring
             output.markers.append(self._marker(0, message.header.stamp, lateral, vertical, distance, 0.45, (0.95, 0.35, 0.15)))
-            cv2.circle(annotated, (int(px), int(py)), 8, (0, 80, 255), 2)
-            cv2.putText(annotated, "RING {:.2f}".format(score), (int(px) + 8, int(py)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 80, 255), 2)
+            if annotated is not None:
+                cv2.circle(annotated, (int(px), int(py)), 8, (0, 80, 255), 2)
+                cv2.putText(annotated, "RING {:.2f}".format(score), (int(px) + 8, int(py)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 80, 255), 2)
         self.detections_pub.publish(output)
-        try:
-            annotated_msg = self.bridge.cv2_to_imgmsg(annotated, encoding="bgr8")
-            annotated_msg.header = message.header
-            self.image_pub.publish(annotated_msg)
-        except Exception as error:
-            self.get_logger().warning("Could not publish detection preview: {}".format(error))
+        self.get_logger().debug(
+            "TIMING target_preprocess_ms={:.2f} enabled={}".format(
+                preprocess_ms, self.illumination_enabled
+            )
+        )
+        if annotated is not None:
+            try:
+                annotated_msg = self.bridge.cv2_to_imgmsg(annotated, encoding="bgr8")
+                annotated_msg.header = message.header
+                self.image_pub.publish(annotated_msg)
+            except Exception as error:
+                self.get_logger().warning("Could not publish detection preview: {}".format(error))
 
 
 def main(args=None):

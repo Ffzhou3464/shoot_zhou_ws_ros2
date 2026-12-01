@@ -45,6 +45,9 @@ def generate_launch_description():
             "clue_service": LaunchConfiguration("use_clue_vision"),
             "target_detection": "true",
             "calibrate_camera_info": "true",
+            "illumination_preprocess": LaunchConfiguration("illumination_preprocess"),
+            "simulation_mode": "true",
+            "target_processing_rate": "10.0",
         }.items(),
     )
     rviz = Node(
@@ -63,6 +66,7 @@ def generate_launch_description():
         DeclareLaunchArgument("scan_source", default_value="map"),
         DeclareLaunchArgument("render_engine", default_value="ogre"),
         DeclareLaunchArgument("use_clue_vision", default_value="false"),
+        DeclareLaunchArgument("illumination_preprocess", default_value="true"),
         sim,
         vision,
         TimerAction(period=8.0, actions=[navigation]),

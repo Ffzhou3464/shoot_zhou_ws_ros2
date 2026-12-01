@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 import cv2
+cv2.setNumThreads(2)
 import numpy as np
 import rclpy
 from ament_index_python.packages import get_package_share_directory
@@ -17,6 +18,8 @@ from cv_bridge import CvBridge
 from rclpy.node import Node
 from sensor_msgs.msg import Image
 from std_srvs.srv import Trigger
+
+from illumination import preprocess_illumination
 
 
 FRUIT_CODES = {"榴莲": 6, "杨桃": 7, "山竹": 8}
@@ -43,17 +46,31 @@ class ClueDetectionNode(Node):
         self.declare_parameter("confidence_threshold", 0.90)
         self.declare_parameter("api_timeout", 10.0)
         self.declare_parameter("api_retry", 2)
+        self.declare_parameter("illumination_preprocess", True)
+        self.declare_parameter("illumination_clip_limit", 2.0)
+        self.declare_parameter("illumination_grid_size", 8)
+        self.declare_parameter("illumination_target_luma", 128.0)
         self.bridge = CvBridge()
         self.frame_message = None
         self.frame_lock = threading.Lock()
         self.session = None
         self.ocr = None
         self.last_ocr_text = ""
+        self.last_fruit_confidence = 0.0
         self.client = None
         self.model_path = Path(str(self.get_parameter("fruit_model_path").value))
         self.confidence_threshold = float(self.get_parameter("confidence_threshold").value)
         self.api_timeout = float(self.get_parameter("api_timeout").value)
         self.api_retry = max(1, int(self.get_parameter("api_retry").value))
+        self.illumination_enabled = bool(self.get_parameter("illumination_preprocess").value)
+        clip_limit = float(self.get_parameter("illumination_clip_limit").value)
+        grid_size = int(self.get_parameter("illumination_grid_size").value)
+        if clip_limit <= 0.0 or grid_size < 2:
+            raise ValueError("illumination_clip_limit and illumination_grid_size must be positive")
+        self.illumination_target_luma = float(self.get_parameter("illumination_target_luma").value)
+        self.illumination_clahe = cv2.createCLAHE(
+            clipLimit=clip_limit, tileGridSize=(grid_size, grid_size)
+        )
         self.create_subscription(
             Image, str(self.get_parameter("image_topic").value), self.image_callback, 10
         )
@@ -106,6 +123,7 @@ class ClueDetectionNode(Node):
         probabilities = np.exp(shifted) / np.sum(np.exp(shifted))
         class_id = int(np.argmax(probabilities))
         confidence = float(probabilities[class_id])
+        self.last_fruit_confidence = confidence
         if class_id not in range(3) or confidence < self.confidence_threshold:
             self.get_logger().warning(
                 "Local fruit model has no confident match (class={}, confidence={:.3f})".format(
@@ -264,6 +282,18 @@ class ClueDetectionNode(Node):
 
     def _warmup(self):
         dummy = np.zeros((480, 640, 3), dtype=np.uint8)
+        start = time.perf_counter()
+        preprocess_illumination(
+            dummy,
+            self.illumination_clahe,
+            self.illumination_enabled,
+            self.illumination_target_luma,
+        )
+        self.get_logger().info(
+            "Illumination preprocessing warmup completed in {:.2f}ms".format(
+                (time.perf_counter() - start) * 1000.0
+            )
+        )
         try:
             start = time.perf_counter()
             self._load_onnx().run(None, {"input": np.zeros((1, 3, 224, 224), dtype=np.float32)})
@@ -291,6 +321,19 @@ class ClueDetectionNode(Node):
             response.message = "Could not convert /camera/image_raw: {}".format(error)
             self.get_logger().error(response.message)
             return response
+        preprocess_started = time.perf_counter()
+        image = preprocess_illumination(
+            image,
+            self.illumination_clahe,
+            self.illumination_enabled,
+            self.illumination_target_luma,
+        )
+        self.get_logger().info(
+            "TIMING clue_preprocess_ms={:.2f} enabled={}".format(
+                (time.perf_counter() - preprocess_started) * 1000.0,
+                self.illumination_enabled,
+            )
+        )
         self.get_logger().info("Clue inference on {}x{} full frame".format(image.shape[1], image.shape[0]))
         fruit = None
         math_answer = None

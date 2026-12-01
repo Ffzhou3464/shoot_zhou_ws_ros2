@@ -1,30 +1,281 @@
 #!/usr/bin/env python3
-"""Record simulated fire requests without sending serial commands or claiming hits."""
+"""Evaluate simulation-only shots against Gazebo truth and moving target state."""
+
+import math
 
 import rclpy
+from nav_msgs.msg import Odometry
 from rclpy.node import Node
-from std_msgs.msg import String, UInt32
+from std_msgs.msg import Bool, Float64MultiArray, String, UInt8, UInt32
+
+
+ROBOT_FOOTPRINT = ((0.28, 0.15), (0.28, -0.15), (-0.12, -0.15), (-0.12, 0.15))
+TASK_CENTERS = {-1: (-1.10, 0.50), 0: (-1.10, 0.50), 1: (0.0, 0.50), 2: (1.10, 0.50)}
+ROTATING_TAGS = {
+    1: (0.150000, 0.000000),
+    2: (0.046353, 0.142658),
+    3: (-0.121353, 0.088168),
+    4: (-0.121353, -0.088168),
+    5: (0.046353, -0.142658),
+}
+
+
+def yaw_from_quaternion(q):
+    return math.atan2(
+        2.0 * (q.w * q.z + q.x * q.y),
+        1.0 - 2.0 * (q.y * q.y + q.z * q.z),
+    )
+
+
+def projected_footprint(x, y, yaw):
+    cosine = math.cos(yaw)
+    sine = math.sin(yaw)
+    return tuple(
+        (x + cosine * local_x - sine * local_y,
+         y + sine * local_x + cosine * local_y)
+        for local_x, local_y in ROBOT_FOOTPRINT
+    )
+
+
+def contains_all(points, center_x, center_y, size_x, size_y):
+    half_x = size_x * 0.5
+    half_y = size_y * 0.5
+    return all(
+        center_x - half_x - 1e-6 <= px <= center_x + half_x + 1e-6
+        and center_y - half_y - 1e-6 <= py <= center_y + half_y + 1e-6
+        for px, py in points
+    )
+
+
+def ring_score(error_x, error_z):
+    radius = math.hypot(error_x, error_z)
+    if radius <= 0.225 * 0.14:
+        return 10
+    if radius <= 0.225 * 0.31:
+        return 9
+    if radius <= 0.225 * 0.49:
+        return 8
+    if radius <= 0.225 * 0.67:
+        return 7
+    if radius <= 0.225 * 0.84:
+        return 6
+    return 0
 
 
 class ShootRequestLogger(Node):
     def __init__(self):
         super().__init__("shoot_sim")
+        self.declare_parameter("projectile_speed", 15.0)
+        self.declare_parameter("rotation_speed", 1.0)
+        self.declare_parameter("moving_speed", 0.25)
+        self.declare_parameter("moving_travel", 0.15)
+        self.projectile_speed = float(self.get_parameter("projectile_speed").value)
+        self.rotation_speed = float(self.get_parameter("rotation_speed").value)
+        self.moving_speed = float(self.get_parameter("moving_speed").value)
+        self.moving_travel = float(self.get_parameter("moving_travel").value)
+        if self.projectile_speed <= 0.0 or self.moving_travel <= 0.0:
+            raise ValueError("projectile_speed and moving_travel must be positive")
+
         self.request_count = 0
+        self.match_score = 0
+        self.truth_pose = None
+        self.target_state = None
+        self.target_state_received_ns = None
+        self.selected_target_id = None
+        self.finish_reported = False
         self.count_pub = self.create_publisher(UInt32, "/shoot_sim/request_count", 10)
-        self.request_sub = self.create_subscription(String, "/shoot", self.on_request, 10)
+        self.create_subscription(String, "/shoot", self.on_request, 10)
+        self.create_subscription(Odometry, "/sim/ground_truth_odom", self.on_truth, 10)
+        self.create_subscription(
+            Float64MultiArray, "/shoot_sim/target_state", self.on_target_state, 10
+        )
+        self.create_subscription(UInt8, "/shoot_sim/target_id", self.on_target_id, 10)
+        self.create_subscription(Bool, "/shoot_sim/mission_complete", self.on_mission_complete, 10)
         self.get_logger().info(
-            "SIMULATION ONLY: listening on /shoot; no serial device is opened and no hit is reported"
+            "Simulation hit model ready: truth odom, target joint phase, projectile_speed={:.1f} m/s".format(
+                self.projectile_speed
+            )
         )
 
-    def on_request(self, msg):
+    def on_truth(self, message):
+        pose = message.pose.pose
+        self.truth_pose = (
+            pose.position.x,
+            pose.position.y,
+            pose.position.z,
+            yaw_from_quaternion(pose.orientation),
+        )
+        self._check_finish_zone()
+
+    def on_target_state(self, message):
+        if len(message.data) < 3:
+            return
+        self.target_state = tuple(float(value) for value in message.data[:3])
+        self.target_state_received_ns = self.get_clock().now().nanoseconds
+
+    def on_target_id(self, message):
+        self.selected_target_id = int(message.data)
+
+    def on_mission_complete(self, message):
+        if message.data:
+            self._report_finish_zone(final=True)
+
+    def _check_finish_zone(self):
+        self._report_finish_zone(final=False)
+
+    def _report_finish_zone(self, final):
+        if self.finish_reported or self.truth_pose is None:
+            return
+        x, y, _z, yaw = self.truth_pose
+        distance = math.hypot(x - 1.55, y - 1.55)
+        if not final and distance > 0.12:
+            return
+        corners = projected_footprint(x, y, yaw)
+        inside = contains_all(corners, 1.60, 1.60, 0.40, 0.40)
+        xs = [point[0] for point in corners]
+        ys = [point[1] for point in corners]
+        self.get_logger().info(
+            "RESULT finish_zone body_inside={} center=({:.3f},{:.3f}) yaw_deg={:.1f} "
+            "bounds_x=({:.3f},{:.3f}) bounds_y=({:.3f},{:.3f}) distance_to_center_m={:.3f} zone=0.40x0.40".format(
+                inside, x, y, math.degrees(yaw), min(xs), max(xs), min(ys), max(ys), distance
+            )
+        )
+        self.finish_reported = True
+
+    def _target_stage(self, target_id):
+        if target_id == 0:
+            return "ring", -1, (-1.10, -1.40), 0.26, 0.45
+        if target_id in ROTATING_TAGS:
+            return "rotating", 1, (0.0, -1.00), None, 0.07
+        if target_id in range(6, 9):
+            return "moving", 2, (1.10, -1.00), 0.26, 0.07
+        return None
+
+    def _state_elapsed(self):
+        if self.target_state is None:
+            return None
+        now_ns = self.get_clock().now().nanoseconds
+        age = max(0.0, (now_ns - self.target_state_received_ns) / 1e9)
+        angle, offset, elapsed = self.target_state
+        return angle + self.rotation_speed * age, offset, elapsed + age
+
+    def _target_at(self, target_id, stage, base, elapsed):
+        base_x, plane_y = base
+        if stage == "ring":
+            return base_x, plane_y, 0.26
+        if stage == "rotating":
+            angle = self.target_state[0] + self.rotation_speed * max(
+                0.0, elapsed - self.target_state[2]
+            )
+            local_y, local_z = ROTATING_TAGS[target_id]
+            rotated_y = math.cos(angle) * local_y - math.sin(angle) * local_z
+            rotated_z = math.sin(angle) * local_y + math.cos(angle) * local_z
+            return base_x + rotated_y, plane_y, 0.26 + rotated_z
+        if self.moving_speed == 0.0:
+            offset = 0.0
+        else:
+            phase = self.moving_speed / self.moving_travel * elapsed
+            offset = self.moving_travel * math.sin(phase)
+        return base_x + offset, plane_y, 0.26
+
+    def _evaluate_shot(self, target_id):
+        if self.truth_pose is None:
+            return "truth_pose=UNAVAILABLE"
+        stage_info = self._target_stage(target_id)
+        if stage_info is None:
+            return "target_id={} status=UNAVAILABLE".format(target_id)
+        stage, task_index, target_base, target_z, target_size = stage_info
+        if self.target_state is None:
+            return "target_id={} status=TARGET_STATE_UNAVAILABLE".format(target_id)
+
+        x, y, _body_z, yaw = self.truth_pose
+        footprint = projected_footprint(x, y, yaw)
+        task_x, task_y = TASK_CENTERS[task_index]
+        in_task = contains_all(footprint, task_x, task_y, 0.38, 0.32)
+        muzzle_x, muzzle_y, muzzle_z = x, y, 0.26
+        state_angle, state_offset, elapsed_now = self._state_elapsed()
+        target_now = self._target_at(target_id, stage, target_base, elapsed_now)
+        target_x, target_y, target_z = target_now
+        forward_y = math.sin(yaw)
+        if abs(forward_y) < 1e-4:
+            return "target_id={} status=BEAM_PARALLEL_TO_TARGET".format(target_id)
+        travel_y = (target_y - muzzle_y) / forward_y
+        if travel_y <= 0.0:
+            return "target_id={} status=TARGET_BEHIND_SHOOTER".format(target_id)
+
+        # The shot follows the chassis heading and is pitched to the selected target's
+        # current height. Lateral alignment is therefore a real miss distance.
+        impact_x = muzzle_x + math.cos(yaw) * travel_y
+        impact_z = target_z
+        flight_distance = math.sqrt(
+            travel_y * travel_y + (impact_x - muzzle_x) ** 2 + (target_z - muzzle_z) ** 2
+        )
+        flight_time = flight_distance / self.projectile_speed
+        elapsed_now = self._state_elapsed()[2]
+        impact_elapsed = elapsed_now + flight_time
+        target_impact_x, _target_impact_y, target_impact_z = self._target_at(
+            target_id, stage, target_base, impact_elapsed
+        )
+        error_x = impact_x - target_impact_x
+        error_z = impact_z - target_impact_z
+        if stage == "ring":
+            score = ring_score(error_x, error_z)
+            result = "RING_{}".format(score) if score else "MISS"
+        else:
+            score = 10 if abs(error_x) <= target_size * 0.5 and abs(error_z) <= target_size * 0.5 else 0
+            result = "HIT" if score else "MISS"
+        self.match_score += score
+        xs = [point[0] for point in footprint]
+        ys = [point[1] for point in footprint]
+        return (
+            "stage={} target_id={} body_pose=({:.3f},{:.3f},{:.1f}deg) flight_ms={:.1f} impact_error_x_cm={:.2f} "
+            "impact_error_z_cm={:.2f} body_in_task={} task_center=({:.2f},{:.2f}) "
+            "target_now_x={:.3f} target_impact_x={:.3f} joint_phase={:.3f} joint_offset={:.3f} "
+            "body_bounds_x=({:.3f},{:.3f}) body_bounds_y=({:.3f},{:.3f}) result={} "
+            "shot_score={} match_score={}".format(
+                stage,
+                target_id,
+                x,
+                y,
+                math.degrees(yaw),
+                flight_time * 1000.0,
+                error_x * 100.0,
+                error_z * 100.0,
+                in_task,
+                task_x,
+                task_y,
+                target_x,
+                target_impact_x,
+                state_angle,
+                state_offset,
+                min(xs),
+                max(xs),
+                min(ys),
+                max(ys),
+                result,
+                score,
+                self.match_score,
+            )
+        )
+
+    def on_request(self, message):
         self.request_count += 1
         count = UInt32()
         count.data = self.request_count
         self.count_pub.publish(count)
-        self.get_logger().info(
-            "SIMULATION ONLY: recorded fire request {} (payload={!r}); no actuator feedback".format(
-                self.request_count, msg.data
+        if message.data != "fire":
+            self.get_logger().warning(
+                "SHOT_EVAL request={} ignored unexpected payload={!r}".format(
+                    self.request_count, message.data
+                )
             )
+            return
+        if self.selected_target_id is None:
+            verdict = "target_id=UNAVAILABLE"
+        else:
+            verdict = self._evaluate_shot(self.selected_target_id)
+        self.get_logger().info(
+            "SHOT_EVAL request={} payload=fire {}".format(self.request_count, verdict)
         )
 
 
