@@ -14,7 +14,7 @@ from cv_bridge import CvBridge
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseStamped, Twist
 from lifecycle_msgs.srv import GetState
-from nav2_msgs.action import NavigateToPose
+from nav2_msgs.action import NavigateThroughPoses, NavigateToPose
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.executors import SingleThreadedExecutor
@@ -76,6 +76,9 @@ class ShootControlNode(Node):
         self.latest_camera = None
         self.create_subscription(Image, "/camera/image_raw", self._camera_callback, qos_profile_sensor_data)
         self.nav_client = ActionClient(self, NavigateToPose, "/navigate_to_pose")
+        self.nav_through_client = ActionClient(
+            self, NavigateThroughPoses, "/navigate_through_poses"
+        )
         self.nav_state_client = self.create_client(GetState, "/bt_navigator/get_state")
         self.tf_buffer = Buffer(node=self)
         self.tf_listener = TransformListener(self.tf_buffer, self, spin_thread=False)
@@ -200,29 +203,25 @@ class ShootControlNode(Node):
         deadline = time.monotonic() + self.vision_timeout_sec
         stable_frames = 0
         last_stamp_ns = None
-        search_started = time.monotonic()
-        last_seen = None
         while rclpy.ok() and time.monotonic() < deadline:
             marker = self.latest_detections.get(target_id)
             command = Twist()
             stamp_ns = None if marker is None else (marker.header.stamp.sec * 1_000_000_000 + marker.header.stamp.nanosec)
             lateral = None if marker is None else marker.pose.position.x
             distance = None if marker is None else marker.pose.position.z
-            if target_id in range(1, 6):
-                rotating_markers = [
-                    item for marker_id, item in self.latest_detections.items()
-                    if marker_id in range(1, 6)
-                ]
-                if len(rotating_markers) >= 2:
-                    lateral = sum(item.pose.position.x for item in rotating_markers) / len(rotating_markers)
-                    distance = sum(item.pose.position.z for item in rotating_markers) / len(rotating_markers)
-                    stamp_ns = max(
-                        item.header.stamp.sec * 1_000_000_000 + item.header.stamp.nanosec
-                        for item in rotating_markers
-                    )
+            target_ids = range(1, 6) if target_id in range(1, 6) else range(6, 9)
+            target_markers = [
+                item for marker_id, item in self.latest_detections.items()
+                if marker_id in target_ids
+            ]
+            if marker is None and target_markers:
+                lateral = sum(item.pose.position.x for item in target_markers) / len(target_markers)
+                distance = sum(item.pose.position.z for item in target_markers) / len(target_markers)
+                stamp_ns = max(
+                    item.header.stamp.sec * 1_000_000_000 + item.header.stamp.nanosec
+                    for item in target_markers
+                )
             if stamp_ns is not None and 0 <= self.get_clock().now().nanoseconds - stamp_ns <= 500_000_000:
-                last_seen = time.monotonic()
-                search_started = last_seen
                 if abs(lateral) <= self.vision_lateral_tolerance:
                     if stamp_ns != last_stamp_ns:
                         stable_frames += 1
@@ -238,15 +237,10 @@ class ShootControlNode(Node):
                         return True
                 else:
                     stable_frames = 0
-                    angle = math.atan2(lateral, distance)
-                    command.angular.z = max(-0.25, min(0.25, -1.6 * angle))
+                    command.linear.y = max(-0.25, min(0.25, -0.45 * lateral))
             else:
                 stable_frames = 0
                 last_stamp_ns = None
-                if last_seen is None or time.monotonic() - last_seen > 0.5:
-                    # Sweep in place when the target is outside the camera view.
-                    phase = (time.monotonic() - search_started) % 16.0
-                    command.angular.z = 0.20 if phase < 4.0 or phase >= 12.0 else -0.20
             self.cmd_vel_pub.publish(command)
             self._spin_once(0.05)
         self._publish_stop()
@@ -326,7 +320,11 @@ class ShootControlNode(Node):
     def _wait_for_nav_server(self, timeout_sec=120.0):
         deadline = time.monotonic() + timeout_sec
         while rclpy.ok() and time.monotonic() < deadline:
-            if self.nav_client.wait_for_server(timeout_sec=0.2) and self.nav_state_client.service_is_ready():
+            if (
+                self.nav_client.wait_for_server(timeout_sec=0.2)
+                and self.nav_through_client.wait_for_server(timeout_sec=0.2)
+                and self.nav_state_client.service_is_ready()
+            ):
                 future = self.nav_state_client.call_async(GetState.Request())
                 while rclpy.ok() and not future.done() and time.monotonic() < deadline:
                     self._spin_once(0.1)
@@ -337,17 +335,72 @@ class ShootControlNode(Node):
         return False
 
     @staticmethod
+    def _make_pose(x, y, yaw_deg, stamp):
+        pose = PoseStamped()
+        pose.header.frame_id = "map"
+        pose.header.stamp = stamp
+        pose.pose.position.x = float(x)
+        pose.pose.position.y = float(y)
+        half_yaw = math.radians(float(yaw_deg)) * 0.5
+        pose.pose.orientation.z = math.sin(half_yaw)
+        pose.pose.orientation.w = math.cos(half_yaw)
+        return pose
+
+    @staticmethod
     def _make_goal(x, y, yaw_deg, stamp):
         goal = NavigateToPose.Goal()
-        goal.pose = PoseStamped()
-        goal.pose.header.frame_id = "map"
-        goal.pose.header.stamp = stamp
-        goal.pose.pose.position.x = float(x)
-        goal.pose.pose.position.y = float(y)
-        half_yaw = math.radians(float(yaw_deg)) * 0.5
-        goal.pose.pose.orientation.z = math.sin(half_yaw)
-        goal.pose.pose.orientation.w = math.cos(half_yaw)
+        goal.pose = ShootControlNode._make_pose(x, y, yaw_deg, stamp)
         return goal
+
+    def _navigate_through_poses(self, name, poses):
+        goal = NavigateThroughPoses.Goal()
+        stamp = self.get_clock().now().to_msg()
+        goal.poses = [
+            self._make_pose(x, y, yaw_deg, stamp)
+            for x, y, yaw_deg in poses
+        ]
+        started = self.get_clock().now()
+        self.get_logger().info(
+            "Navigate through stage={} poses={}".format(name, poses)
+        )
+
+        response = self._wait_future(
+            self.nav_through_client.send_goal_async(goal),
+            15.0,
+            "Nav2 through-poses acceptance ({})".format(name),
+        )
+        if response is None or not response.accepted:
+            self._publish_stop()
+            self.get_logger().error("Nav2 rejected through-poses stage {}".format(name))
+            return False
+
+        self.current_goal_handle = response
+        result = self._wait_future(
+            response.get_result_async(),
+            self.navigation_timeout_sec,
+            "Nav2 through-poses result ({})".format(name),
+        )
+        self.current_goal_handle = None
+        self._publish_stop()
+        if result is None:
+            cancel = response.cancel_goal_async()
+            self._wait_future(cancel, 5.0, "cancel Nav2 through-poses ({})".format(name))
+            return False
+
+        elapsed = self._elapsed_sim(started)
+        if result.status != GoalStatus.STATUS_SUCCEEDED:
+            self.get_logger().error(
+                "RESULT stage={} status={} sim_sec={:.3f}".format(
+                    name, result.status, elapsed
+                )
+            )
+            return False
+        self.get_logger().info(
+            "RESULT stage={} status=SUCCEEDED sim_sec={:.3f} poses={}".format(
+                name, elapsed, len(poses)
+            )
+        )
+        return True
 
     def _navigate(self, name, x, y, yaw_deg):
         self._publish_stop()
@@ -487,11 +540,10 @@ class ShootControlNode(Node):
         self.get_logger().info("RESULT competition status=STARTED")
         self._play_mp3(self.mp3_dir / "start.mp3")
 
-        if not self._navigate("start_clearance", -1.25, 1.35, -90.0):
-            self.get_logger().error("Competition aborted while leaving the start corner")
-            return False
-
-        if not self._navigate("clue", *GOALS[0][1:]):
+        if not self._navigate_through_poses(
+            "start_to_clue",
+            [(-1.25, 1.35, -90.0), GOALS[0][1:]],
+        ):
             self.get_logger().error("Competition aborted before reaching the clue point")
             return False
         clue_pose = self._lookup_pose()
@@ -531,21 +583,25 @@ class ShootControlNode(Node):
         self._announce_target("rotating", rotating_id)
         self._announce_target("moving", moving_id)
 
-        if not self._navigate("clue_exit", -1.10, 1.35, -90.0):
-            self.get_logger().error("Competition aborted at clue-board exit")
-            return False
-
-        for name, x, y, yaw_deg in GOALS[1:]:
-            if name in ("rotating", "moving"):
-                previous_x = -1.10 if name == "rotating" else 0.0
-                if not self._navigate(name + "_corridor_entry", previous_x, CORRIDOR_Y, 0.0):
-                    return False
-                if not self._navigate(name + "_corridor_crossing", x, CORRIDOR_Y, 0.0):
-                    return False
-            if not self._navigate(name, x, y, yaw_deg):
-                self.get_logger().error("Competition aborted at {} navigation".format(name))
+        routes = (
+            ("ring", -1.10, 0.50, -90.0, 0, None),
+            ("rotating", 0.0, 0.50, -90.0, rotating_id, -1.10),
+            ("moving", 1.10, 0.50, -90.0, moving_id, 0.0),
+        )
+        for index, (name, x, y, yaw_deg, target_id, entry_x) in enumerate(routes):
+            if index == 0:
+                route_name = "clue_to_ring"
+                poses = [(-1.10, 1.35, -90.0), (x, y, yaw_deg)]
+            else:
+                route_name = "ring_to_rotating" if name == "rotating" else "rotating_to_moving"
+                poses = [
+                    (entry_x, CORRIDOR_Y, -90.0),
+                    (x, CORRIDOR_Y, -90.0),
+                    (x, y, yaw_deg),
+                ]
+            if not self._navigate_through_poses(route_name, poses):
+                self.get_logger().error("Competition aborted while navigating {}".format(name))
                 return False
-            target_id = 0 if name == "ring" else rotating_id if name == "rotating" else moving_id
             if self.vision_alignment and not self._align_to_target(target_id):
                 self.get_logger().error("Competition aborted before aligning target {}".format(target_id))
                 return False

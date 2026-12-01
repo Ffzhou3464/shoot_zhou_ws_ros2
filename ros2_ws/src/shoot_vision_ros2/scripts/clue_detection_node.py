@@ -183,11 +183,26 @@ class ClueDetectionNode(Node):
             return " ".join(" ".join(str(item[1]) for item in (result or []) if len(item) > 1).split())
 
         def local_answer(text):
-            match = re.search(r"(\d+)\s*个(?:苹果|水果|物品).*?(?:吃)?(?:掉|了|拿走|取走)\s*(\d+)\s*个", text)
-            if match:
-                result = int(match.group(1)) - int(match.group(2))
-                if result in range(1, 6):
-                    return result
+            text = re.sub(r"\s+", "", text or "")
+            units = r"(?:个|只|支|辆|朵|颗|本|件|块|根|瓶|张|条|棵|把|枚|双|盒|头|匹|尾|粒|株|片)"
+            counts = list(re.finditer(r"(?<!\d)(\d{1,2})" + units, text))
+            if not counts:
+                return None
+
+            subtraction = r"(?:送给|送走|吃掉|吃了|拿走|取走|摘走|飞走|开走|用掉|用去|剪掉|减去|拿出|取出|带走)"
+            no_action = re.search(
+                r"(?:没有|没|未)(?:[\u4e00-\u9fff]{0,8})?(?:拿走|取走|吃掉|送走|送给|摘走|飞走|开走|用掉|带走)",
+                text,
+            )
+            if no_action and no_action.start() >= counts[0].end():
+                value = int(counts[0].group(1))
+                return value if value in range(1, 6) else None
+
+            for first, second in zip(counts, counts[1:]):
+                if re.search(subtraction, text[first.end():second.start()]):
+                    result = int(first.group(1)) - int(second.group(1))
+                    if result in range(1, 6):
+                        return result
             return None
 
         text = read_text(image)
