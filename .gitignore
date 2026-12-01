@@ -29,3 +29,8 @@ src/abot_vlm/temp2/
 *副本*
 src/abot_vlm/scripts/API_KEY.py
 src/abot_vlm/scripts/API_KEY_DOUBAO.py
+
+# Local credentials
+API_KEY*.py
+.env
+.env.*

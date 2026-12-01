@@ -2,7 +2,7 @@ from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, TimerAction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
@@ -13,6 +13,7 @@ def generate_launch_description():
     bringup_share = Path(get_package_share_directory("shoot_bringup"))
     nav2_share = Path(get_package_share_directory("nav2_bringup"))
     sim_launch = bringup_share / "launch" / "sim.launch.py"
+    vision_launch = Path(get_package_share_directory("shoot_vision_ros2")) / "launch" / "vision.launch.py"
     nav2_launch = nav2_share / "launch" / "bringup_launch.py"
     map_file = bringup_share / "maps" / "shoot.yaml"
     params_file = bringup_share / "config" / "nav2_params.yaml"
@@ -37,6 +38,15 @@ def generate_launch_description():
             "use_composition": "False",
         }.items(),
     )
+    vision = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(str(vision_launch)),
+        launch_arguments={
+            "use_sim_time": "true",
+            "clue_service": LaunchConfiguration("use_clue_vision"),
+            "target_detection": "true",
+            "calibrate_camera_info": "true",
+        }.items(),
+    )
     rviz = Node(
         package="rviz2",
         executable="rviz2",
@@ -52,7 +62,9 @@ def generate_launch_description():
         DeclareLaunchArgument("rviz", default_value="false"),
         DeclareLaunchArgument("scan_source", default_value="map"),
         DeclareLaunchArgument("render_engine", default_value="ogre"),
+        DeclareLaunchArgument("use_clue_vision", default_value="false"),
         sim,
-        navigation,
+        vision,
+        TimerAction(period=8.0, actions=[navigation]),
         rviz,
     ])

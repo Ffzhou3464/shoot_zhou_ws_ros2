@@ -25,6 +25,8 @@ def generate_launch_description():
             DeclareLaunchArgument("mock_clue", default_value="true"),
             DeclareLaunchArgument("clue_settle", default_value="0.35"),
             DeclareLaunchArgument("navigation_timeout_sec", default_value="180.0"),
+            DeclareLaunchArgument("vision_alignment", default_value="true"),
+            DeclareLaunchArgument("vision_timeout_sec", default_value="20.0"),
             Node(
                 package="shoot_control_ros2",
                 executable="shoot_control_ros2",
@@ -44,6 +46,12 @@ def generate_launch_description():
                         ),
                         "navigation_timeout_sec": ParameterValue(
                             LaunchConfiguration("navigation_timeout_sec"), value_type=float
+                        ),
+                        "vision_alignment": ParameterValue(
+                            LaunchConfiguration("vision_alignment"), value_type=bool
+                        ),
+                        "vision_timeout_sec": ParameterValue(
+                            LaunchConfiguration("vision_timeout_sec"), value_type=float
                         ),
                         "mp3_dir": str(mp3_dir),
                     }

@@ -18,17 +18,21 @@ class StaticMapScan(Node):
         super().__init__("static_map_scan")
         default_yaml = str(Path(get_package_share_directory("shoot_bringup")) / "maps" / "shoot.yaml")
         self.declare_parameter("map_yaml", default_yaml)
-        self.declare_parameter("odom_topic", "/odom")
+        self.declare_parameter("odom_topic", "/sim/ground_truth_odom")
         self.declare_parameter("scan_topic", "/scan")
         self.declare_parameter("frame_id", "laser_link")
         self.declare_parameter("update_rate", 10.0)
         self.declare_parameter("range_min", 0.1)
         self.declare_parameter("range_max", 12.0)
-        self.declare_parameter("samples", 360)
+        self.declare_parameter("samples", 180)
         self.declare_parameter("angle_min", -3.14)
         self.declare_parameter("angle_max", 3.14)
-        self.declare_parameter("laser_x", 0.1)
+        # base_footprint -> base_link (0.04 m) -> laser_link (0.06 m)
+        self.declare_parameter("laser_x", 0.10)
         self.declare_parameter("laser_y", 0.0)
+        self.declare_parameter("map_offset_x", 0.0)
+        self.declare_parameter("map_offset_y", 0.0)
+        self.declare_parameter("map_offset_yaw", 0.0)
 
         map_yaml = Path(self.get_parameter("map_yaml").value)
         (
@@ -56,6 +60,9 @@ class StaticMapScan(Node):
         self.range_max = float(self.get_parameter("range_max").value)
         self.laser_x = float(self.get_parameter("laser_x").value)
         self.laser_y = float(self.get_parameter("laser_y").value)
+        self.map_offset_x = float(self.get_parameter("map_offset_x").value)
+        self.map_offset_y = float(self.get_parameter("map_offset_y").value)
+        self.map_offset_yaw = float(self.get_parameter("map_offset_yaw").value)
         self.update_rate = float(self.get_parameter("update_rate").value)
         if self.samples < 2 or self.range_min <= 0 or self.range_max <= self.range_min or self.update_rate <= 0:
             raise ValueError("Invalid static map scan dimensions or rates")
@@ -150,11 +157,19 @@ class StaticMapScan(Node):
 
         pose = self.odom.pose.pose
         q = pose.orientation
-        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        odom_yaw = math.atan2(
+            2.0 * (q.w * q.z + q.x * q.y),
+            1.0 - 2.0 * (q.y * q.y + q.z * q.z),
+        )
+        offset_cos = math.cos(self.map_offset_yaw)
+        offset_sin = math.sin(self.map_offset_yaw)
+        map_x = self.map_offset_x + offset_cos * pose.position.x - offset_sin * pose.position.y
+        map_y = self.map_offset_y + offset_sin * pose.position.x + offset_cos * pose.position.y
+        yaw = self.map_offset_yaw + odom_yaw
         yaw_cos = math.cos(yaw)
         yaw_sin = math.sin(yaw)
-        sensor_x = pose.position.x + yaw_cos * self.laser_x - yaw_sin * self.laser_y
-        sensor_y = pose.position.y + yaw_sin * self.laser_x + yaw_cos * self.laser_y
+        sensor_x = map_x + yaw_cos * self.laser_x - yaw_sin * self.laser_y
+        sensor_y = map_y + yaw_sin * self.laser_x + yaw_cos * self.laser_y
         angle_increment = (self.angle_max - self.angle_min) / (self.samples - 1)
 
         scan = LaserScan()

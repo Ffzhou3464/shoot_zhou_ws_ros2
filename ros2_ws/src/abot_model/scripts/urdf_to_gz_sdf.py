@@ -33,6 +33,20 @@ def set_box(collision, size, pose):
     set_text(collision, "pose", pose)
 
 
+def set_low_friction(collision, coefficient="0.05"):
+    surface = collision.find("surface")
+    if surface is None:
+        surface = ET.SubElement(collision, "surface")
+    friction = surface.find("friction")
+    if friction is None:
+        friction = ET.SubElement(surface, "friction")
+    ode = friction.find("ode")
+    if ode is None:
+        ode = ET.SubElement(friction, "ode")
+    set_text(ode, "mu", coefficient)
+    set_text(ode, "mu2", coefficient)
+
+
 def set_wheel_cylinder(collision):
     geometry = collision.find("geometry")
     if geometry is None:
@@ -43,17 +57,7 @@ def set_wheel_cylinder(collision):
     set_text(cylinder, "length", "0.050")
     set_text(collision, "pose", "0.04 0 0 -1.57079632679 0 0")
 
-    surface = collision.find("surface")
-    if surface is None:
-        surface = ET.SubElement(collision, "surface")
-    friction = surface.find("friction")
-    if friction is None:
-        friction = ET.SubElement(surface, "friction")
-    ode = friction.find("ode")
-    if ode is None:
-        ode = ET.SubElement(friction, "ode")
-    set_text(ode, "mu", "1.0")
-    set_text(ode, "mu2", "1.0")
+    set_low_friction(collision)
 
 
 def configure_sensors(model, scan_source):
@@ -95,16 +99,52 @@ def configure_sensors(model, scan_source):
         elif sensor_type == "camera":
             set_text(sensor, "topic", "/camera/image_raw")
             set_text(sensor, "gz_frame_id", "camera_link")
-            set_text(sensor, "update_rate", "10")
+            set_text(sensor, "update_rate", "5")
+            sensor_pose = set_text(sensor, "pose", "0.08 0 0 0 0 0")
+            sensor_pose.set("relative_to", "camera_link")
             image = sensor.find("camera/image")
             if image is None:
                 raise ValueError("The original camera has no image configuration")
-            set_text(image, "width", "320")
-            set_text(image, "height", "240")
+            set_text(image, "width", "640")
+            set_text(image, "height", "480")
+            camera = sensor.find("camera")
+            if camera is None:
+                raise ValueError("The original camera sensor has no camera element")
+            set_text(camera, "horizontal_fov", "0.88954754257")
+            distortion = camera.find("distortion")
+            if distortion is None:
+                distortion = ET.SubElement(camera, "distortion")
+            for name, value in (
+                ("k1", "-0.496545"),
+                ("k2", "0.234349"),
+                ("k3", "0"),
+                ("p1", "-0.012381"),
+                ("p2", "-0.004793"),
+            ):
+                set_text(distortion, name, value)
+            set_text(distortion, "center", "0.519872265625 0.5719500625")
         else:
             raise ValueError("Unsupported sensor type in Abot URDF: {}".format(sensor_type))
 
         set_text(sensor, "always_on", "true")
+
+    # gz sdf -p folds fixed URDF links into their parent and retains base_imu
+    # as a named frame. Attach the sensor to the surviving chassis link while
+    # preserving the original IMU frame as its pose reference.
+    imu_link = next((link for link in model.findall("link") if link.get("name") == "base_footprint"), None)
+    if imu_link is None:
+        raise ValueError("Converted Abot model has no base_footprint link for the IMU")
+    imu = ET.SubElement(imu_link, "sensor", {"name": "abot_imu", "type": "imu"})
+    ET.SubElement(imu, "pose", {"relative_to": "base_imu"}).text = "0 0 0 0 0 0"
+    set_text(imu, "always_on", "true")
+    set_text(imu, "update_rate", "50")
+    set_text(imu, "topic", "/imu/data")
+    set_text(imu, "gz_frame_id", "base_imu")
+    imu_data = ET.SubElement(imu, "imu")
+    for measurement in ("angular_velocity", "linear_acceleration"):
+        section = ET.SubElement(imu_data, measurement)
+        for axis in ("x", "y", "z"):
+            ET.SubElement(section, axis)
 
 
 def configure_collisions(model):
@@ -121,11 +161,13 @@ def configure_collisions(model):
     if base_collision is None:
         raise ValueError("Converted Abot model has no chassis collision")
     set_box(base_collision, "0.36 0.22 0.163", "0.08 0 0.0815 0 0 0")
+    set_low_friction(base_collision)
 
     for collision in list(base.findall("collision")):
         if collision is not base_collision:
             base.remove(collision)
 
+    model.set("xmlns:gz", "http://gazebosim.org/schema")
     for wheel_name in ("link_left_w", "link_left_s", "link_right_w", "link_right_s"):
         wheel = links.get(wheel_name)
         collision = wheel.find("collision") if wheel is not None else None
@@ -158,31 +200,16 @@ def configure_materials(model):
             set_text(material, "ambient", "0.35 0.35 0.35 1")
 
 
-def add_diff_drive(model):
+def add_planar_velocity_control(model):
     plugin = ET.SubElement(
         model,
         "plugin",
         {
-            "filename": "gz-sim-diff-drive-system",
-            "name": "gz::sim::systems::DiffDrive",
+            "filename": "gz-sim-velocity-control-system",
+            "name": "gz::sim::systems::VelocityControl",
         },
     )
-    for joint in ("joint_left_w", "joint_left_s"):
-        ET.SubElement(plugin, "left_joint").text = joint
-    for joint in ("joint_right_w", "joint_right_s"):
-        ET.SubElement(plugin, "right_joint").text = joint
-    set_text(plugin, "wheel_separation", "0.2176")
-    set_text(plugin, "wheel_radius", "0.0435")
     set_text(plugin, "topic", "/cmd_vel")
-    set_text(plugin, "odom_topic", "/odom")
-    set_text(plugin, "tf_topic", "/tf")
-    set_text(plugin, "frame_id", "odom")
-    set_text(plugin, "child_frame_id", "base_footprint")
-    set_text(plugin, "odom_publish_frequency", "30")
-    set_text(plugin, "max_linear_velocity", "0.6")
-    set_text(plugin, "min_linear_velocity", "-0.6")
-    set_text(plugin, "max_angular_velocity", "1.2")
-    set_text(plugin, "min_angular_velocity", "-1.2")
 
 
 def convert(gz, urdf, output, scan_source):
@@ -204,7 +231,17 @@ def convert(gz, urdf, output, scan_source):
     configure_collisions(model)
     configure_sensors(model, scan_source)
     configure_materials(model)
-    add_diff_drive(model)
+    add_planar_velocity_control(model)
+    # Ground-truth pose drives map ray casting; the EKF input below is also
+    # generated from Gazebo truth, instead of the simulated wheel dynamics.
+    truth = ET.SubElement(model, "plugin", {
+        "filename": "gz-sim-odometry-publisher-system",
+        "name": "gz::sim::systems::OdometryPublisher",
+    })
+    set_text(truth, "odom_topic", "/sim/ground_truth_odom")
+    set_text(truth, "odom_frame", "map")
+    set_text(truth, "robot_base_frame", "base_footprint")
+    set_text(truth, "odom_publish_frequency", "20")
 
     ET.indent(root, space="  ")
     output = Path(output)

@@ -37,7 +37,7 @@ def rectangles_from_grid(grid):
     return rectangles
 
 
-def render_world(width, height, pixels, resolution, origin_x, origin_y, threshold, negate, render_engine):
+def render_world(width, height, pixels, resolution, origin_x, origin_y, threshold, negate, render_engine, ground_only):
     occupied = []
     for row_index in range(height):
         row = []
@@ -47,7 +47,7 @@ def render_world(width, height, pixels, resolution, origin_x, origin_y, threshol
             row.append(probability > threshold)
         occupied.append(row)
 
-    rects = rectangles_from_grid(occupied)
+    rects = [] if ground_only else rectangles_from_grid(occupied)
     world = [
         '<?xml version="1.0"?>',
         '<sdf version="1.9">',
@@ -62,6 +62,7 @@ def render_world(width, height, pixels, resolution, origin_x, origin_y, threshol
         '    <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">',
         '      <render_engine>{}</render_engine>'.format(render_engine),
         '    </plugin>',
+        '    <plugin filename="gz-sim-imu-system" name="gz::sim::systems::Imu"/>',
         '    <gravity>0 0 -9.81</gravity>',
         '    <light name="sun" type="directional">',
         '      <pose>0 0 10 0 0 0</pose>',
@@ -106,12 +107,14 @@ def main():
     parser.add_argument("--yaml", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--render-engine", choices=("ogre", "ogre2"), default="ogre")
+    parser.add_argument("--ground-only", action="store_true")
     args = parser.parse_args()
 
     width, height, pixels = read_pgm(args.map)
     resolution, origin_x, origin_y, threshold, negate, _ = parse_map_yaml(args.yaml)
     world, rectangle_count = render_world(
-        width, height, pixels, resolution, origin_x, origin_y, threshold, negate, args.render_engine
+        width, height, pixels, resolution, origin_x, origin_y, threshold, negate,
+        args.render_engine, args.ground_only
     )
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)

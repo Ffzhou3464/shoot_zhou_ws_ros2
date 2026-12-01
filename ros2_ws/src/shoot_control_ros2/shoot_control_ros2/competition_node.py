@@ -8,32 +8,35 @@ import sys
 import time
 from pathlib import Path
 
+import cv2
 import rclpy
+from cv_bridge import CvBridge
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseStamped, Twist
+from lifecycle_msgs.srv import GetState
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
+from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
+from sensor_msgs.msg import Image
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
+from visualization_msgs.msg import MarkerArray
 
 
 GOALS = (
-    ("clue", 0.35, -0.18, 90.0),
-    ("ring", 0.95, -0.40, 0.0),
-    ("rotating", 0.95, -1.62, 0.0),
-    ("moving", 0.95, -2.80, 0.0),
+    ("clue", -1.03, 1.15, 180.0),
+    ("ring", -1.10, 0.50, -90.0),
+    ("rotating", 0.0, 0.50, -90.0),
+    ("moving", 1.10, 0.50, -90.0),
 )
-CLUE_APPROACH = ("clue_approach", 0.85, -0.18, 90.0)
-# The ROS 1 relative end offset lands in an unknown/border cell of the current
-# Nav2 map. Keep the end goal at the nearest interior point with >=0.34 m map
-# clearance for the configured robot footprint.
-END_TRANSLATION_SAFE_MIN = (0.173, -2.940)
+END_GOAL = (1.55, 1.55, -90.0)
+CORRIDOR_Y = 1.52
 
 
 class ShootControlNode(Node):
@@ -47,6 +50,9 @@ class ShootControlNode(Node):
         self.declare_parameter("clue_settle", 0.35)
         self.declare_parameter("mp3_dir", "")
         self.declare_parameter("navigation_timeout_sec", 180.0)
+        self.declare_parameter("vision_alignment", True)
+        self.declare_parameter("vision_timeout_sec", 20.0)
+        self.declare_parameter("vision_lateral_tolerance", 0.08)
 
         self.auto_start = bool(self.get_parameter("auto_start").value)
         self.mock_clue = bool(self.get_parameter("mock_clue").value)
@@ -54,13 +60,23 @@ class ShootControlNode(Node):
         self.navigation_timeout_sec = float(
             self.get_parameter("navigation_timeout_sec").value
         )
+        self.vision_alignment = bool(self.get_parameter("vision_alignment").value)
+        self.vision_timeout_sec = float(self.get_parameter("vision_timeout_sec").value)
+        self.vision_lateral_tolerance = float(self.get_parameter("vision_lateral_tolerance").value)
         self.mp3_dir = Path(str(self.get_parameter("mp3_dir").value))
 
         self.executor = None
         self.current_goal_handle = None
-        self.cmd_vel_pub = self.create_publisher(Twist, "/cmd_vel", 10)
+        # Feed direct alignment commands through Nav2's smoother and collision monitor.
+        self.cmd_vel_pub = self.create_publisher(Twist, "/cmd_vel_nav", 10)
         self.shoot_pub = self.create_publisher(String, "/shoot", 10)
+        self.latest_detections = {}
+        self.create_subscription(MarkerArray, "/target/detections", self._target_callback, 10)
+        self.bridge = CvBridge()
+        self.latest_camera = None
+        self.create_subscription(Image, "/camera/image_raw", self._camera_callback, qos_profile_sensor_data)
         self.nav_client = ActionClient(self, NavigateToPose, "/navigate_to_pose")
+        self.nav_state_client = self.create_client(GetState, "/bt_navigator/get_state")
         self.tf_buffer = Buffer(node=self)
         self.tf_listener = TransformListener(self.tf_buffer, self, spin_thread=False)
         self.clue_client = self.create_client(Trigger, "/clue_detection")
@@ -81,6 +97,12 @@ class ShootControlNode(Node):
         response.message = "3,7"
         self.get_logger().info("Mock /clue_detection returned 3,7")
         return response
+
+    def _target_callback(self, message):
+        self.latest_detections = {marker.id: marker for marker in message.markers}
+
+    def _camera_callback(self, message):
+        self.latest_camera = message
 
     def _spin_once(self, timeout_sec=0.1):
         self.executor.spin_once(timeout_sec=timeout_sec)
@@ -129,6 +151,111 @@ class ShootControlNode(Node):
 
     def _publish_stop(self):
         self.cmd_vel_pub.publish(Twist())
+
+    def _align_clue_board(self):
+        started = self.get_clock().now()
+        deadline = time.monotonic() + self.vision_timeout_sec
+        last_stamp = None
+        stable = 0
+        while rclpy.ok() and time.monotonic() < deadline:
+            msg = self.latest_camera
+            stamp = None if msg is None else (msg.header.stamp.sec, msg.header.stamp.nanosec)
+            if msg is not None and stamp != last_stamp:
+                last_stamp = stamp
+                frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
+                height, width = frame.shape[:2]
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                mask = cv2.morphologyEx(cv2.threshold(gray, 180, 255, cv2.THRESH_BINARY)[1],
+                                        cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)))
+                contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                boxes = [cv2.boundingRect(c) for c in contours if cv2.contourArea(c) > 500]
+                boxes = [b for b in boxes if b[2] >= 25 and b[3] >= 40 and b[2] < width * .8
+                         and b[3] / b[2] > .4]
+                command = Twist()
+                if boxes:
+                    x, y, w, h = max(boxes, key=lambda b: b[2] * b[3])
+                    error = (x + w / 2) - width / 2
+                    complete = x > 5 and x + w < width - 5 and y > 5 and y + h < height - 5
+                    if complete and w >= 80 and h >= 100 and abs(error) < 35:
+                        stable += 1
+                        if stable >= 2:
+                            self._publish_stop()
+                            self.get_logger().info("RESULT stage=clue_alignment status=SUCCEEDED sim_sec={:.3f} box={}".format(self._elapsed_sim(started), (x, y, w, h)))
+                            return True
+                    else:
+                        stable = 0
+                        command.angular.z = max(-.25, min(.25, -error * .0015))
+                        if (y <= 5 or y + h >= height - 5) and abs(error) < width * .25:
+                            command.linear.x = -.05
+                else:
+                    stable = 0
+                self.cmd_vel_pub.publish(command)
+            self._spin_once(.05)
+        self._publish_stop()
+        self.get_logger().error("RESULT stage=clue_alignment status=TIMEOUT: complete clue board not visible")
+        return False
+
+    def _align_to_target(self, target_id):
+        started = self.get_clock().now()
+        deadline = time.monotonic() + self.vision_timeout_sec
+        stable_frames = 0
+        last_stamp_ns = None
+        search_started = time.monotonic()
+        last_seen = None
+        while rclpy.ok() and time.monotonic() < deadline:
+            marker = self.latest_detections.get(target_id)
+            command = Twist()
+            stamp_ns = None if marker is None else (marker.header.stamp.sec * 1_000_000_000 + marker.header.stamp.nanosec)
+            lateral = None if marker is None else marker.pose.position.x
+            distance = None if marker is None else marker.pose.position.z
+            if target_id in range(1, 6):
+                rotating_markers = [
+                    item for marker_id, item in self.latest_detections.items()
+                    if marker_id in range(1, 6)
+                ]
+                if len(rotating_markers) >= 2:
+                    lateral = sum(item.pose.position.x for item in rotating_markers) / len(rotating_markers)
+                    distance = sum(item.pose.position.z for item in rotating_markers) / len(rotating_markers)
+                    stamp_ns = max(
+                        item.header.stamp.sec * 1_000_000_000 + item.header.stamp.nanosec
+                        for item in rotating_markers
+                    )
+            if stamp_ns is not None and 0 <= self.get_clock().now().nanoseconds - stamp_ns <= 500_000_000:
+                last_seen = time.monotonic()
+                search_started = last_seen
+                if abs(lateral) <= self.vision_lateral_tolerance:
+                    if stamp_ns != last_stamp_ns:
+                        stable_frames += 1
+                        last_stamp_ns = stamp_ns
+                    if stable_frames >= 2:
+                        self._publish_stop()
+                        self.get_logger().info(
+                            "RESULT stage=target_alignment target_id={} status=SUCCEEDED "
+                            "lateral_m={:.3f} sim_sec={:.3f}".format(
+                                target_id, lateral, self._elapsed_sim(started)
+                            )
+                        )
+                        return True
+                else:
+                    stable_frames = 0
+                    angle = math.atan2(lateral, distance)
+                    command.angular.z = max(-0.25, min(0.25, -1.6 * angle))
+            else:
+                stable_frames = 0
+                last_stamp_ns = None
+                if last_seen is None or time.monotonic() - last_seen > 0.5:
+                    # Sweep in place when the target is outside the camera view.
+                    phase = (time.monotonic() - search_started) % 16.0
+                    command.angular.z = 0.20 if phase < 4.0 or phase >= 12.0 else -0.20
+            self.cmd_vel_pub.publish(command)
+            self._spin_once(0.05)
+        self._publish_stop()
+        self.get_logger().error(
+            "RESULT stage=target_alignment target_id={} status=TIMEOUT sim_sec={:.3f}".format(
+                target_id, self._elapsed_sim(started)
+            )
+        )
+        return False
 
     def _play_mp3(self, path):
         path = Path(path)
@@ -199,9 +326,13 @@ class ShootControlNode(Node):
     def _wait_for_nav_server(self, timeout_sec=120.0):
         deadline = time.monotonic() + timeout_sec
         while rclpy.ok() and time.monotonic() < deadline:
-            if self.nav_client.wait_for_server(timeout_sec=0.2):
-                return True
-            self._spin_once(0.05)
+            if self.nav_client.wait_for_server(timeout_sec=0.2) and self.nav_state_client.service_is_ready():
+                future = self.nav_state_client.call_async(GetState.Request())
+                while rclpy.ok() and not future.done() and time.monotonic() < deadline:
+                    self._spin_once(0.1)
+                if future.done() and future.result() is not None and future.result().current_state.label == "active":
+                    return True
+            self._spin_once(1.0)
         self.get_logger().error("Nav2 /navigate_to_pose action server is unavailable")
         return False
 
@@ -326,57 +457,6 @@ class ShootControlNode(Node):
         self.get_logger().error("Could not get TF map -> base_footprint")
         return None
 
-    @staticmethod
-    def _normalize_angle(angle):
-        return math.atan2(math.sin(angle), math.cos(angle))
-
-    def _drive_to_clue_pose(self, x, y, yaw_deg, timeout_sec=30.0):
-        """Use TF feedback for the short final correction after Nav2 approach."""
-        target_yaw = math.radians(yaw_deg)
-        started = self.get_clock().now()
-        deadline = time.monotonic() + timeout_sec
-        while rclpy.ok() and time.monotonic() < deadline:
-            pose = self._lookup_pose(timeout_sec=0.5)
-            if pose is None:
-                self._publish_stop()
-                return False
-
-            dx = x - pose[0]
-            dy = y - pose[1]
-            distance = math.hypot(dx, dy)
-            yaw_error = self._normalize_angle(target_yaw - pose[2])
-            command = Twist()
-
-            if distance > 0.035:
-                heading_error = self._normalize_angle(math.atan2(dy, dx) - pose[2])
-                if abs(heading_error) > 0.18:
-                    command.angular.z = max(-0.6, min(0.6, 1.5 * heading_error))
-                else:
-                    command.linear.x = min(0.12, max(0.035, 0.6 * distance))
-                    command.angular.z = max(-0.35, min(0.35, heading_error))
-            elif abs(yaw_error) > 0.08:
-                command.angular.z = max(-0.4, min(0.4, 1.2 * yaw_error))
-            else:
-                self._publish_stop()
-                self.get_logger().info(
-                    "RESULT stage=clue_tf_correction status=SUCCEEDED "
-                    "sim_sec={:.3f} final_error_m={:.3f}".format(
-                        self._elapsed_sim(started), distance
-                    )
-                )
-                return True
-
-            self.cmd_vel_pub.publish(command)
-            self._spin_once(0.05)
-
-        self._publish_stop()
-        self.get_logger().error(
-            "RESULT stage=clue_tf_correction status=TIMEOUT sim_sec={:.3f}".format(
-                self._elapsed_sim(started)
-            )
-        )
-        return False
-
     def _wait_for_start(self):
         if self.auto_start:
             self.get_logger().info("auto_start=true; beginning competition")
@@ -407,18 +487,31 @@ class ShootControlNode(Node):
         self.get_logger().info("RESULT competition status=STARTED")
         self._play_mp3(self.mp3_dir / "start.mp3")
 
-        clue_started = self.get_clock().now()
-        if not self._navigate(*CLUE_APPROACH):
-            self.get_logger().error("Competition aborted at clue approach navigation")
+        if not self._navigate("start_clearance", -1.25, 1.35, -90.0):
+            self.get_logger().error("Competition aborted while leaving the start corner")
             return False
-        if not self._drive_to_clue_pose(*GOALS[0][1:]):
+
+        if not self._navigate("clue", *GOALS[0][1:]):
             self.get_logger().error("Competition aborted before reaching the clue point")
             return False
+        clue_pose = self._lookup_pose()
+        if clue_pose is None:
+            self.get_logger().error("Competition aborted: map -> base_footprint TF is unavailable")
+            return False
+        clue_error = math.hypot(GOALS[0][1] - clue_pose[0], GOALS[0][2] - clue_pose[1])
+        if clue_error > 0.15:
+            self.get_logger().error(
+                "Competition aborted: clue pose error {:.3f} m exceeds 0.15 m".format(clue_error)
+            )
+            return False
         self.get_logger().info(
-            "RESULT stage=clue status=SUCCEEDED sim_sec={:.3f}".format(
-                self._elapsed_sim(clue_started)
+            "RESULT stage=clue_tf_check status=SUCCEEDED final_error_m={:.3f}".format(
+                clue_error
             )
         )
+
+        if not self.mock_clue and not self._align_clue_board():
+            return False
 
         self._publish_stop()
         settle_started = self.get_clock().now()
@@ -438,9 +531,23 @@ class ShootControlNode(Node):
         self._announce_target("rotating", rotating_id)
         self._announce_target("moving", moving_id)
 
+        if not self._navigate("clue_exit", -1.10, 1.35, -90.0):
+            self.get_logger().error("Competition aborted at clue-board exit")
+            return False
+
         for name, x, y, yaw_deg in GOALS[1:]:
+            if name in ("rotating", "moving"):
+                previous_x = -1.10 if name == "rotating" else 0.0
+                if not self._navigate(name + "_corridor_entry", previous_x, CORRIDOR_Y, 0.0):
+                    return False
+                if not self._navigate(name + "_corridor_crossing", x, CORRIDOR_Y, 0.0):
+                    return False
             if not self._navigate(name, x, y, yaw_deg):
                 self.get_logger().error("Competition aborted at {} navigation".format(name))
+                return False
+            target_id = 0 if name == "ring" else rotating_id if name == "rotating" else moving_id
+            if self.vision_alignment and not self._align_to_target(target_id):
+                self.get_logger().error("Competition aborted before aligning target {}".format(target_id))
                 return False
             message = String()
             message.data = "fire"
@@ -451,22 +558,7 @@ class ShootControlNode(Node):
                 )
             )
 
-        pose = self._lookup_pose()
-        if pose is None:
-            self._publish_stop()
-            return False
-        requested_x = pose[0] - 1.0
-        requested_y = pose[1] - 0.5
-        target_x = max(requested_x, END_TRANSLATION_SAFE_MIN[0])
-        target_y = max(requested_y, END_TRANSLATION_SAFE_MIN[1])
-        target_yaw_deg = math.degrees(pose[2])
-        self.get_logger().info(
-            "End translation from TF: current=({:.3f},{:.3f}) requested=({:.3f},{:.3f}) "
-            "safe_goal=({:.3f},{:.3f})".format(
-                pose[0], pose[1], requested_x, requested_y, target_x, target_y
-            )
-        )
-        if not self._navigate("end_translation", target_x, target_y, target_yaw_deg):
+        if not self._navigate("end_translation", *END_GOAL):
             self.get_logger().error("Competition aborted at end translation")
             self._publish_stop()
             return False

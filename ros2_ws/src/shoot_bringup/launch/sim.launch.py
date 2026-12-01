@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 import shlex
 
 from ament_index_python.packages import get_package_share_directory
@@ -7,6 +8,7 @@ from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, Opaq
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def launch_setup(context, *args, **kwargs):
@@ -46,13 +48,27 @@ def launch_setup(context, *args, **kwargs):
         parameters=[{"use_sim_time": True}],
         output="screen",
     )
+    camera_optical_tf = Node(
+        package="tf2_ros",
+        executable="static_transform_publisher",
+        name="camera_optical_frame_publisher",
+        arguments=[
+            "--x", "0.08", "--y", "0", "--z", "0",
+            "--roll", "-1.57079632679", "--pitch", "0", "--yaw", "-1.57079632679",
+            "--frame-id", "camera_link", "--child-frame-id", "camera_optical_frame",
+        ],
+        parameters=[{"use_sim_time": True}],
+        output="screen",
+    )
     bridge_args = [
-        "/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock",
+        "/world/shoot_world/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock",
         "/cmd_vel@geometry_msgs/msg/Twist]gz.msgs.Twist",
-        "/odom@nav_msgs/msg/Odometry[gz.msgs.Odometry",
-        "/tf@tf2_msgs/msg/TFMessage[gz.msgs.Pose_V",
+        "/sim/ground_truth_odom@nav_msgs/msg/Odometry[gz.msgs.Odometry",
+        "/imu/data@sensor_msgs/msg/Imu[gz.msgs.IMU",
         "/camera/image_raw@sensor_msgs/msg/Image[gz.msgs.Image",
         "/camera/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo",
+        "/model/shoot_rotating_target/joint/rotor_joint/cmd_vel@std_msgs/msg/Float64]gz.msgs.Double",
+        "/model/shoot_moving_target/joint/moving_slide/cmd_vel@std_msgs/msg/Float64]gz.msgs.Double",
     ]
     if scan_source == "gazebo":
         bridge_args.append("/scan@sensor_msgs/msg/LaserScan[gz.msgs.LaserScan")
@@ -63,12 +79,39 @@ def launch_setup(context, *args, **kwargs):
         name="ros_gz_bridge",
         arguments=bridge_args,
         parameters=[{"use_sim_time": True}],
+        remappings=[
+            ("/world/shoot_world/clock", "/clock"),
+            ("/camera/camera_info", "/camera/gz_camera_info"),
+        ],
         output="screen",
     )
     shoot_sim = Node(
         package="shoot_bringup",
         executable="shoot_sim.py",
         name="shoot_sim",
+        parameters=[{"use_sim_time": True}],
+        output="screen",
+    )
+    target_motion = Node(
+        package="shoot_bringup",
+        executable="target_motion.py",
+        name="shoot_target_motion",
+        parameters=[
+            {
+                "use_sim_time": True,
+                "rotation_speed": ParameterValue(LaunchConfiguration("rotation_speed"), value_type=float),
+                "moving_speed": ParameterValue(LaunchConfiguration("moving_speed"), value_type=float),
+                "moving_travel": ParameterValue(LaunchConfiguration("moving_travel"), value_type=float),
+            }
+        ],
+        output="screen",
+    )
+    ekf = Node(
+        package="robot_localization",
+        executable="ekf_node",
+        name="ekf_filter_node",
+        parameters=[str(bringup_share / "config" / "ekf.yaml"), {"use_sim_time": True}],
+        remappings=[("odometry/filtered", "/odom")],
         output="screen",
     )
     gz_server = IncludeLaunchDescription(
@@ -86,9 +129,10 @@ def launch_setup(context, *args, **kwargs):
             "-world", "shoot_world",
             "-file", str(model_file),
             "-name", "abot",
-            "-x", "0.0",
-            "-y", "0.0",
+            "-x", "-1.50",
+            "-y", "1.53",
             "-z", "0.020",
+            "-Y", "-1.57079632679",
         ],
         output="screen",
     )
@@ -104,15 +148,30 @@ def launch_setup(context, *args, **kwargs):
         ],
         output="screen",
     )
+    truth_odom = Node(
+        package="shoot_bringup",
+        executable="truth_odom.py",
+        name="truth_odometry",
+        parameters=[{"use_sim_time": True}],
+        output="screen",
+    )
 
     actions = [
         SetEnvironmentVariable("GZ_PARTITION", "shoot_zhou_ws_jazzy"),
+        SetEnvironmentVariable(
+            "GZ_SIM_RESOURCE_PATH",
+            str(bringup_share / "models") + (":" + os.environ["GZ_SIM_RESOURCE_PATH"] if os.environ.get("GZ_SIM_RESOURCE_PATH") else ""),
+        ),
         bridge,
         robot_state_publisher,
         joint_state_publisher,
+        camera_optical_tf,
         shoot_sim,
+        target_motion,
+        ekf,
         gz_server,
         TimerAction(period=5.0, actions=[spawn]),
+        truth_odom,
     ]
     if scan_source == "map":
         actions.append(map_scan)
@@ -136,5 +195,8 @@ def generate_launch_description():
             default_value="ogre",
             description="Gazebo sensor renderer: ogre for VM compatibility or ogre2 for GPU lidar",
         ),
+        DeclareLaunchArgument("rotation_speed", default_value="1.0"),
+        DeclareLaunchArgument("moving_speed", default_value="0.25"),
+        DeclareLaunchArgument("moving_travel", default_value="0.15"),
         OpaqueFunction(function=launch_setup),
     ])
