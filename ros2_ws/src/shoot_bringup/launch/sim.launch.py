@@ -60,6 +60,18 @@ def launch_setup(context, *args, **kwargs):
         parameters=[{"use_sim_time": True}],
         output="screen",
     )
+    map_to_odom_tf = Node(
+        package="tf2_ros",
+        executable="static_transform_publisher",
+        name="simulation_map_to_odom",
+        arguments=[
+            "--x", "-1.50", "--y", "1.53", "--z", "0",
+            "--roll", "0", "--pitch", "0", "--yaw", "-1.57079632679",
+            "--frame-id", "map", "--child-frame-id", "odom",
+        ],
+        parameters=[{"use_sim_time": True}],
+        output="screen",
+    )
     bridge_args = [
         "/world/shoot_world/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock",
         "/cmd_vel@geometry_msgs/msg/Twist]gz.msgs.Twist",
@@ -174,6 +186,7 @@ def launch_setup(context, *args, **kwargs):
         robot_state_publisher,
         joint_state_publisher,
         camera_optical_tf,
+        map_to_odom_tf,
         shoot_sim,
         target_motion,
         ekf,

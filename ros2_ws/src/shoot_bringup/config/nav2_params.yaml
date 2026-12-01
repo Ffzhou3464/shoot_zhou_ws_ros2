@@ -28,7 +28,8 @@ amcl:
     robot_model_type: "nav2_amcl::OmniMotionModel"
     save_pose_rate: 0.5
     sigma_hit: 0.10
-    tf_broadcast: true
+    # The VM simulation /odom comes from Gazebo truth. sim.launch publishes its exact map->odom transform.
+    tf_broadcast: false
     transform_tolerance: 1.0
     update_min_a: 0.05
     update_min_d: 0.05
@@ -98,8 +99,8 @@ controller_server:
     general_goal_checker:
       stateful: True
       plugin: "nav2_controller::SimpleGoalChecker"
-      xy_goal_tolerance: 0.08
-      yaw_goal_tolerance: 0.10
+      xy_goal_tolerance: 0.04
+      yaw_goal_tolerance: 0.06
     FollowPath:
       plugin: "nav2_mppi_controller::MPPIController"
       time_steps: 56
@@ -203,8 +204,8 @@ local_costmap:
       width: 3
       height: 3
       resolution: 0.05
-      # Matches the Jazzy SDF chassis box and wheel envelope with a small margin.
-      footprint: "[[0.28, 0.15], [0.28, -0.15], [-0.12, -0.15], [-0.12, 0.15]]"
+      # ROS 1 footprint is centered on base_link; base_link is +0.04 m from base_footprint.
+      footprint: "[[0.215, 0.15], [0.215, -0.15], [-0.135, -0.15], [-0.135, 0.15]]"
       plugins: ["voxel_layer", "inflation_layer"]
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
@@ -242,7 +243,7 @@ global_costmap:
       publish_frequency: 1.0
       global_frame: map
       robot_base_frame: base_footprint
-      footprint: "[[0.28, 0.15], [0.28, -0.15], [-0.12, -0.15], [-0.12, 0.15]]"
+      footprint: "[[0.215, 0.15], [0.215, -0.15], [-0.135, -0.15], [-0.135, 0.15]]"
       resolution: 0.05
       track_unknown_space: true
       plugins: ["static_layer", "obstacle_layer", "inflation_layer"]

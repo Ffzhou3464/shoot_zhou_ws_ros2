@@ -24,11 +24,11 @@
       <visual name="tag_5"><pose>-0.009 0.046353 -0.142658 0 0 0</pose><geometry><box><size>0.010 0.07 0.07</size></box></geometry><material><ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse><pbr><metal><albedo_map>model://shoot_tag_textures/materials/textures/aruco_5.png</albedo_map><roughness>0.98</roughness></metal></pbr></material></visual>
     </link>
     <joint name="rotor_joint" type="revolute">
-      <pose>0 0 0.26 0 0 0</pose><parent>base</parent><child>rotor</child>
+      <pose>0 0 0 0 0 0</pose><parent>base</parent><child>rotor</child>
       <axis><xyz>1 0 0</xyz><limit><lower>-100000</lower><upper>100000</upper><effort>12</effort><velocity>4</velocity></limit><dynamics><damping>0.08</damping><friction>0.01</friction></dynamics></axis>
     </joint>
     <plugin filename="gz-sim-joint-controller-system" name="gz::sim::systems::JointController">
-      <joint_name>rotor_joint</joint_name><topic>/model/shoot_rotating_target/joint/rotor_joint/cmd_vel</topic><initial_velocity>1.0</initial_velocity>
+      <joint_name>rotor_joint</joint_name><topic>/model/shoot_rotating_target/joint/rotor_joint/cmd_vel</topic><initial_velocity>0.0</initial_velocity>
     </plugin>
     <plugin filename="gz-sim-joint-state-publisher-system" name="gz::sim::systems::JointStatePublisher"><joint_name>rotor_joint</joint_name></plugin>
   </model>

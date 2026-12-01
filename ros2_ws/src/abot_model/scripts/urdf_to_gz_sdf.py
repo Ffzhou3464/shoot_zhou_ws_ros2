@@ -99,7 +99,9 @@ def configure_sensors(model, scan_source):
         elif sensor_type == "camera":
             set_text(sensor, "topic", "/camera/image_raw")
             set_text(sensor, "gz_frame_id", "camera_link")
-            set_text(sensor, "update_rate", "5")
+            # At 10 Hz the cart advances 2.5 cm per frame at its nominal speed,
+            # while keeping the VM's EKF and Nav2 loops responsive.
+            set_text(sensor, "update_rate", "10")
             sensor_pose = set_text(sensor, "pose", "0.08 0 0 0 0 0")
             sensor_pose.set("relative_to", "camera_link")
             image = sensor.find("camera/image")
@@ -111,6 +113,24 @@ def configure_sensors(model, scan_source):
             if camera is None:
                 raise ValueError("The original camera sensor has no camera element")
             set_text(camera, "horizontal_fov", "0.88954754257")
+            # Match Gazebo's actual projection principal point and focal lengths
+            # to the ROS 1 camera calibration used by OpenCV PnP.
+            lens = camera.find("lens")
+            if lens is None:
+                lens = ET.SubElement(camera, "lens")
+            set_text(lens, "type", "gnomonical")
+            set_text(lens, "scale_to_hfov", "false")
+            intrinsics = lens.find("intrinsics")
+            if intrinsics is None:
+                intrinsics = ET.SubElement(lens, "intrinsics")
+            for name, value in (
+                ("fx", "671.38664"),
+                ("fy", "668.23485"),
+                ("cx", "332.71825"),
+                ("cy", "274.53603"),
+                ("s", "0"),
+            ):
+                set_text(intrinsics, name, value)
             distortion = camera.find("distortion")
             if distortion is None:
                 distortion = ET.SubElement(camera, "distortion")
@@ -160,7 +180,8 @@ def configure_collisions(model):
     )
     if base_collision is None:
         raise ValueError("Converted Abot model has no chassis collision")
-    set_box(base_collision, "0.36 0.22 0.163", "0.08 0 0.0815 0 0 0")
+    # Express the ROS 1 35 x 30 cm base_link footprint in base_footprint coordinates.
+    set_box(base_collision, "0.35 0.30 0.163", "0.04 0 0.0815 0 0 0")
     set_low_friction(base_collision)
 
     for collision in list(base.findall("collision")):

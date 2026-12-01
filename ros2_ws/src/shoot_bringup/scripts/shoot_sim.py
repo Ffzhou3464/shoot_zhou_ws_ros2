@@ -9,7 +9,8 @@ from rclpy.node import Node
 from std_msgs.msg import Bool, Float64MultiArray, String, UInt8, UInt32
 
 
-ROBOT_FOOTPRINT = ((0.28, 0.15), (0.28, -0.15), (-0.12, -0.15), (-0.12, 0.15))
+ROBOT_FOOTPRINT = ((0.175, 0.15), (0.175, -0.15), (-0.175, -0.15), (-0.175, 0.15))
+BASE_LINK_OFFSET_X = 0.04
 TASK_CENTERS = {-1: (-1.10, 0.50), 0: (-1.10, 0.50), 1: (0.0, 0.50), 2: (1.10, 0.50)}
 ROTATING_TAGS = {
     1: (0.150000, 0.000000),
@@ -28,12 +29,21 @@ def yaw_from_quaternion(q):
 
 
 def projected_footprint(x, y, yaw):
+    center_x = x + math.cos(yaw) * BASE_LINK_OFFSET_X
+    center_y = y + math.sin(yaw) * BASE_LINK_OFFSET_X
     cosine = math.cos(yaw)
     sine = math.sin(yaw)
     return tuple(
-        (x + cosine * local_x - sine * local_y,
-         y + sine * local_x + cosine * local_y)
+        (center_x + cosine * local_x - sine * local_y,
+         center_y + sine * local_x + cosine * local_y)
         for local_x, local_y in ROBOT_FOOTPRINT
+    )
+
+
+def body_center(x, y, yaw):
+    return (
+        x + math.cos(yaw) * BASE_LINK_OFFSET_X,
+        y + math.sin(yaw) * BASE_LINK_OFFSET_X,
     )
 
 
@@ -105,7 +115,6 @@ class ShootRequestLogger(Node):
             pose.position.z,
             yaw_from_quaternion(pose.orientation),
         )
-        self._check_finish_zone()
 
     def on_target_state(self, message):
         if len(message.data) < 3:
@@ -120,24 +129,21 @@ class ShootRequestLogger(Node):
         if message.data:
             self._report_finish_zone(final=True)
 
-    def _check_finish_zone(self):
-        self._report_finish_zone(final=False)
-
     def _report_finish_zone(self, final):
         if self.finish_reported or self.truth_pose is None:
             return
         x, y, _z, yaw = self.truth_pose
-        distance = math.hypot(x - 1.55, y - 1.55)
-        if not final and distance > 0.12:
-            return
+        center_x, center_y = body_center(x, y, yaw)
+        distance = math.hypot(center_x - 1.60, center_y - 1.60)
         corners = projected_footprint(x, y, yaw)
         inside = contains_all(corners, 1.60, 1.60, 0.40, 0.40)
         xs = [point[0] for point in corners]
         ys = [point[1] for point in corners]
         self.get_logger().info(
-            "RESULT finish_zone body_inside={} center=({:.3f},{:.3f}) yaw_deg={:.1f} "
-            "bounds_x=({:.3f},{:.3f}) bounds_y=({:.3f},{:.3f}) distance_to_center_m={:.3f} zone=0.40x0.40".format(
-                inside, x, y, math.degrees(yaw), min(xs), max(xs), min(ys), max(ys), distance
+            "RESULT finish_zone body_inside={} center=({:.3f},{:.3f}) base_footprint=({:.3f},{:.3f}) yaw_deg={:.1f} "
+            "bounds_x=({:.3f},{:.3f}) bounds_y=({:.3f},{:.3f}) center_error_cm={:.2f} zone=0.40x0.40".format(
+                inside, center_x, center_y, x, y, math.degrees(yaw), min(xs), max(xs),
+                min(ys), max(ys), distance * 100.0
             )
         )
         self.finish_reported = True
@@ -189,10 +195,12 @@ class ShootRequestLogger(Node):
             return "target_id={} status=TARGET_STATE_UNAVAILABLE".format(target_id)
 
         x, y, _body_z, yaw = self.truth_pose
+        center_x, center_y = body_center(x, y, yaw)
         footprint = projected_footprint(x, y, yaw)
         task_x, task_y = TASK_CENTERS[task_index]
         in_task = contains_all(footprint, task_x, task_y, 0.38, 0.32)
-        muzzle_x, muzzle_y, muzzle_z = x, y, 0.26
+        task_center_error = math.hypot(center_x - task_x, center_y - task_y)
+        muzzle_x, muzzle_y, muzzle_z = center_x, center_y, 0.26
         state_angle, state_offset, elapsed_now = self._state_elapsed()
         target_now = self._target_at(target_id, stage, target_base, elapsed_now)
         target_x, target_y, target_z = target_now
@@ -228,20 +236,24 @@ class ShootRequestLogger(Node):
         xs = [point[0] for point in footprint]
         ys = [point[1] for point in footprint]
         return (
-            "stage={} target_id={} body_pose=({:.3f},{:.3f},{:.1f}deg) flight_ms={:.1f} impact_error_x_cm={:.2f} "
-            "impact_error_z_cm={:.2f} body_in_task={} task_center=({:.2f},{:.2f}) "
+            "stage={} target_id={} body_pose=({:.3f},{:.3f},{:.1f}deg) base_footprint=({:.3f},{:.3f}) "
+            "flight_ms={:.1f} impact_error_x_cm={:.2f} impact_error_z_cm={:.2f} "
+            "body_in_task={} task_center_error_cm={:.2f} task_center=({:.2f},{:.2f}) "
             "target_now_x={:.3f} target_impact_x={:.3f} joint_phase={:.3f} joint_offset={:.3f} "
             "body_bounds_x=({:.3f},{:.3f}) body_bounds_y=({:.3f},{:.3f}) result={} "
             "shot_score={} match_score={}".format(
                 stage,
                 target_id,
+                center_x,
+                center_y,
+                math.degrees(yaw),
                 x,
                 y,
-                math.degrees(yaw),
                 flight_time * 1000.0,
                 error_x * 100.0,
                 error_z * 100.0,
                 in_task,
+                task_center_error * 100.0,
                 task_x,
                 task_y,
                 target_x,

@@ -48,6 +48,7 @@ def generate_launch_description():
             "illumination_preprocess": LaunchConfiguration("illumination_preprocess"),
             "simulation_mode": "true",
             "target_processing_rate": "10.0",
+            "target_camera_info_topic": "/camera/camera_info",
         }.items(),
     )
     rviz = Node(

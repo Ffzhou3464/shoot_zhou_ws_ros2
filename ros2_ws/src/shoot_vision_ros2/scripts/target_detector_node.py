@@ -102,7 +102,11 @@ class TargetDetector(Node):
         simulated = cv2.imread(str(texture_path), cv2.IMREAD_GRAYSCALE)
         if simulated is None:
             raise FileNotFoundError("Simulated ring texture is missing: {}".format(texture_path))
-        self.ring_templates = [self.ring_template, simulated]
+        self.ring_templates = (
+            [simulated]
+            if self.simulation_mode
+            else [self.ring_template, simulated]
+        )
         self.detections_pub = self.create_publisher(MarkerArray, "/target/detections", 10)
         self.image_pub = self.create_publisher(Image, "/target/detection_image", 10)
         self.create_subscription(CameraInfo, str(self.get_parameter("camera_info_topic").value), self.camera_info, 10)
